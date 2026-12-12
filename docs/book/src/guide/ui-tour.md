@@ -108,6 +108,14 @@ view.
   selection. These pen gestures work with **Pencil mode** on or off. Turn on **Pencil mode**
   in **Preferences › Pen & Touch** to use fingers to move the view. A finger double-tap on a
   flat face starts a sketch on it. Buttons and panels take finger taps as usual.
+  The Windows app reads a pen as a pen too.
+  **Pen and touch modeling** on the same Preferences page also shows actions for the current
+  selection. Drag a profile, face, or edge handle to preview a change, or select a body and drag
+  its Move/Copy triad. Tap the value in the tool strip to open the keypad. Apply commits
+  the preview, and Cancel discards it. Hold the pen still to start an area selection, and while
+  holding it during model area selection, tap a filter with a finger to choose bodies, faces, or
+  edges. A pen stroke anywhere outside a sketch starts one, a finger tap selects a face, a finger
+  double-tap selects the whole body, and fingers move the view even with a tool open.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
   With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
   while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns

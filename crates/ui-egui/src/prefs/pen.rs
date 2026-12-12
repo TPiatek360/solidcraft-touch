@@ -70,9 +70,11 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         if cfg!(target_arch = "wasm32") || caps.pen {
             ui_kit::text(ui, tr!(app, "ui.pen_discovery_hint"), ui_kit::Text::Hint("pen_discovery_hint"));
         }
-        // Only the web app reads pens yet (docs/input-sources.md).
-        #[cfg(target_arch = "wasm32")]
+        // The web app reads pens, and the Windows app reads them from WM_POINTER (docs/input-sources.md).
+        #[cfg(any(target_arch = "wasm32", target_os = "windows"))]
         super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
+        #[cfg(any(target_arch = "wasm32", target_os = "windows"))]
+        super::sketch::check(ui, "shapr_mode", "prefs.touch_modeling", Some("prefs.touch_modeling_help"), &mut app.preferences.shapr_mode);
         right_click(app, ui);
     });
 }

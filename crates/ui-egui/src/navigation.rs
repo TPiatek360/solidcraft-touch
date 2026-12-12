@@ -1097,8 +1097,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // Pencil mode assigns finger gestures to navigation even when the separate preference is off.
     // Without a pen a finger is the only pointer, so a tool or a dialog keeps it; with a pen (one
     // used since the app started, or Pencil mode) the pen does their work and fingers move the view.
-    let pen = app.pen_seen || app.preferences.pencil_mode;
-    let touch_enabled = (app.preferences.touchscreen_navigation || app.preferences.pencil_mode)
+    let pen = app.pen_seen || crate::pencil::enabled(app);
+    let touch_enabled = (app.preferences.touchscreen_navigation || crate::pencil::enabled(app))
         && (pen || (app.tool.is_none() && app.dialog.is_none()))
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;

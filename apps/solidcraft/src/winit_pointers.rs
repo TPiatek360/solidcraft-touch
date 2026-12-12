@@ -15,6 +15,17 @@ use egui::Pos2;
 use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, Phase, PointerEvent, PointerFrame, Source, Tilt};
 use winit::event::{ElementState, Force, MouseButton, TouchPhase, WindowEvent};
 
+/// Whether the platform says touch `id` is a pen's (Windows only: winit hands a pen on as a touch).
+#[cfg(target_os = "windows")]
+fn is_pen(id: u64) -> bool {
+    crate::native_frame::pointer_is_pen(id)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_pen(_id: u64) -> bool {
+    false
+}
+
 /// The mouse's id in the stream; touches use winit's own ids.
 const MOUSE: i64 = -1;
 
@@ -28,11 +39,14 @@ pub struct WinitPointers {
     buttons: u16,
     /// The touches down now, first first: the first is the primary one.
     touches: Vec<u64>,
+    /// Touches the platform says are a pen's (Windows `WM_POINTER`): kept from their start, so
+    /// the lift, which Windows may no longer know by then, stays the pen's.
+    pens: Vec<u64>,
 }
 
 impl Default for WinitPointers {
     fn default() -> Self {
-        Self { frame: PointerFrame::default(), start: Instant::now(), cursor: None, buttons: 0, touches: Vec::new() }
+        Self { frame: PointerFrame::default(), start: Instant::now(), cursor: None, buttons: 0, touches: Vec::new(), pens: Vec::new() }
     }
 }
 
@@ -102,12 +116,22 @@ impl WinitPointers {
                     self.touches.push(touch.id);
                 }
                 let is_primary = self.touches.first() == Some(&touch.id);
+                // winit 0.30 hands a Windows pen on as a touch: ask Windows which it is.
+                if matches!(phase, Phase::Down | Phase::Move) && !self.pens.contains(&touch.id) && self.pens.len() < MAX_CONTACTS && is_pen(touch.id) {
+                    self.pens.push(touch.id);
+                }
+                let pen = self.pens.contains(&touch.id);
                 if matches!(phase, Phase::Up | Phase::Cancel) {
                     self.touches.retain(|t| *t != touch.id);
+                    self.pens.retain(|t| *t != touch.id);
                 }
                 // The same bits, so every winit id stays its own (ids past i64::MAX turn negative).
                 let id = i64::from_ne_bytes(touch.id.to_ne_bytes());
-                let mut e = PointerEvent::new(Source::Touch, id, phase, pos, time);
+                let source = if pen { Source::Pen } else { Source::Touch };
+                if pen {
+                    self.frame.note_touch_source(egui::TouchId::from(touch.id), Source::Pen);
+                }
+                let mut e = PointerEvent::new(source, id, phase, pos, time);
                 e.is_primary = is_primary;
                 e.buttons = u16::from(matches!(phase, Phase::Down | Phase::Move));
                 e.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
@@ -120,6 +144,7 @@ impl WinitPointers {
             WindowEvent::Focused(false) => {
                 self.buttons = 0;
                 self.touches.clear();
+                self.pens.clear();
                 self.frame.lost = true;
             }
             _ => {}

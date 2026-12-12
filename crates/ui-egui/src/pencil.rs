@@ -201,9 +201,15 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
 /// Pen touches leave the frame with Pencil mode off too; fingers keep their usual behavior.
+/// Whether Pencil mode's finger and pen handling is on: Pencil mode itself, or Pen and touch
+/// modeling (`crate::touch_modeling`), which builds on it.
+pub(crate) fn enabled(app: &SolveApp) -> bool {
+    app.preferences.pencil_mode || app.preferences.shapr_mode
+}
+
 pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, taps: &PlatformTaps) {
     let finger_down = taps.finger_down;
-    let pencil = app.preferences.pencil_mode;
+    let pencil = enabled(app);
     if !pencil {
         let pens = std::mem::take(&mut app.viewport.fingers.pens);
         app.viewport.fingers = Fingers { pens, ..Default::default() };
@@ -582,13 +588,19 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
         if phase == Phase::Down && source == Source::Pen && button == Some(0) && buttons == 1 && on_canvas {
             app.viewport.pen_sketch_stroke = None;
             if app.tool.is_none() && app.dialog.is_none() && app.session.active_sketch.is_none() && in_view(app, ctx, pos) {
-                let plane = crate::viewport::pick(app, proj, pos).into_iter().next().and_then(|hit| match hit {
+                let shapr = crate::touch_modeling::on(app);
+                let hits = if shapr && crate::touch_modeling::handle_at(app, proj, pos) { None } else { Some(crate::viewport::pick(app, proj, pos)) };
+                let nothing = hits.as_ref().is_some_and(Vec::is_empty);
+                let plane = hits.and_then(|hits| hits.into_iter().next()).and_then(|hit| match hit {
                     Hit::Face { body, index, point } if crate::dialogs::planar_face(&app.session, &body, index).is_some() => {
                         Some(Sel::Face { body, index, point })
                     }
                     Hit::Plane { name, feature, .. } => Some(Sel::Plane { name, feature }),
                     _ => None,
                 });
+                // Pen and touch modeling: a stroke that starts on nothing sketches on the origin
+                // plane facing the view most.
+                let plane = plane.or_else(|| (shapr && nothing).then(|| crate::touch_modeling::default_plane(proj, pos)));
                 app.viewport.pen_sketch_stroke = plane.map(|plane| SketchStroke {
                     id,
                     view,

@@ -655,6 +655,8 @@ pub struct ViewportState {
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
     /// Pencil mode's fingers on the view (`pencil::filter`).
     pub(crate) fingers: crate::pencil::Fingers,
+    /// Pen and touch modeling's handles and tool strip.
+    pub(crate) touch_modeling: crate::touch_modeling::State,
     /// The layer the view was drawn in last frame, and its axes: a finger elsewhere is on
     /// something over the view, which takes the tap.
     pub(crate) layer: Option<egui::LayerId>,
@@ -11748,7 +11750,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    // Pen and touch modeling: a press on the selection's arrow or the bodies' triad drags it.
+    let body_triad = crate::touch_modeling::body_triad(app);
+    let on_body_handle = |p| body_triad.as_ref().is_some_and(|t| crate::gizmo::contains_pointer(&proj, t, p));
+    let touch_handle = hover.is_some_and(|p| inside && (on_body_handle(p) || crate::touch_modeling::selection_handle_at(app, &proj, p)));
+    let navigating_from_press =
+        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || touch_handle || crate::touch_modeling::pulling(app);
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -11973,9 +11980,47 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
+    let released_at = ui.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    if crate::touch_modeling::pulling(app) {
+        if app.pointers.frame().lost || !ui.input(|i| i.focused) {
+            crate::touch_modeling::cancel_pull(app);
+        } else {
+            let at = released_at.or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            crate::touch_modeling::update_selection_pull(app, at, released_at.is_some() || !primary_down);
+        }
+    }
+    let touch_drag_start = (crate::touch_modeling::on(app)
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !held
+        && resp.drag_started_by(egui::PointerButton::Primary))
+    .then(|| ui.input(|i| i.pointer.press_origin()))
+    .flatten()
+    .filter(|&a| rect.contains(a) && !crate::shell::covered(app, a) && !axes.contains(a));
+    if let Some(a) = touch_drag_start
+        && let Some(p) = released_at.or(hover)
+        && crate::touch_modeling::start_selection_pull(app, &proj, a, p)
+        && released_at.is_some()
+    {
+        crate::touch_modeling::update_selection_pull(app, released_at, true);
+    }
+    let body_drag_start = touch_drag_start.filter(|&p| on_body_handle(p));
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
     let finger_double_tap =
-        app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
+        app.viewport.fingers.double_tap.take().is_some_and(|p| {
+            if crate::touch_modeling::on(app) {
+                crate::touch_modeling::finger_double_tap(app, &proj, p)
+            } else {
+                app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p)
+            }
+        });
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
     let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
@@ -12379,6 +12424,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::tools::finish(app);
             } else if app.tool.is_some() {
                 crate::tools::on_click(app, &proj, p, mods.shift);
+            } else if pen_select
+                && crate::touch_modeling::on(app)
+                && hits.iter().all(|h| matches!(h, Hit::Plane { name, .. } if matches!(name.as_str(), "XY" | "XZ" | "YZ")))
+                && crate::touch_modeling::confirm_on_background(app, ui.ctx())
+            {
+                // Pen and touch modeling: a pen tap on empty space applies the open command.
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
                 let copy_free_3d_move = app.dialog.as_ref().is_some_and(|d| {
                     matches!(d.kind, crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, copy: false, .. }))
@@ -13001,6 +13052,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
+            // Pen and touch modeling's handles take their own drags.
+            && !(crate::touch_modeling::on(app) && crate::touch_modeling::handle_at(app, &proj, a))
+            && !crate::touch_modeling::pulling(app)
         {
             crate::drag_extrude::press(app, &proj, a);
         }
@@ -13094,6 +13148,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
+        && !crate::touch_modeling::pulling(app)
+        && body_drag_start.is_none()
+        && !crate::gizmo::viewport_dragging(ui.ctx(), crate::touch_modeling::body_triad_id())
+        && !touch_drag_start.is_some_and(|a| crate::touch_modeling::handle_at(app, &proj, a))
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
         // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
@@ -13194,9 +13252,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::preview(app, tl, &painter, &proj);
     }
+    crate::touch_modeling::paint_selection_gizmo(app, &painter, &proj);
+    let started_move = app.dialog.is_none()
+        && body_triad.as_ref().is_some_and(|triad| crate::touch_modeling::show_body_gizmo(app, ui, &painter, &proj, triad, body_drag_start));
     if skip_picking {
         crate::pattern_skip::paint(app, &painter, &skip_markers);
-    } else {
+    } else if !started_move {
         crate::canvas::show(app, ui, &painter, &proj);
     }
     crate::sketch_tools::show(app, ui, &painter, &proj);
@@ -13206,6 +13267,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::design_properties::overlay(app, &painter, &proj);
     crate::sketch_dims::show(app, ui, &proj);
     if !card {
+        crate::touch_modeling::show_contextual_actions(app, ui, rect);
+        crate::touch_modeling::show_tool_controls(app, ui, rect);
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
@@ -16318,6 +16381,96 @@ mod tests {
         assert!(h.app.viewport.boxsel.is_some());
         idle_pen_frame(&mut h, Phase::Up, to);
         assert!(h.app.session.active_sketch.is_none());
+    }
+
+    /// Pen and touch modeling: a pen stroke that starts on nothing sketches on the origin plane
+    /// facing the view most; with the preference off it box-selects as before.
+    #[test]
+    fn touch_modeling_pen_stroke_on_empty_space_sketches_on_the_plane_facing_the_view() {
+        use crate::input_sources::Phase;
+        for shapr in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.shapr_mode = shapr;
+            h.call("ui.view", json!({"view":"front"}));
+            h.settle();
+            let rect = h.app.viewport.rect.unwrap();
+            let from = rect.left_top() + egui::vec2(rect.width() * 0.3, rect.height() * 0.3);
+            let to = from + vec2(40.0, 10.0);
+            let proj = projection(&h.app, rect);
+            assert!(pick(&h.app, &proj, from).is_empty(), "nothing under the stroke's start");
+            idle_pen_frame(&mut h, Phase::Down, from);
+            idle_pen_frame(&mut h, Phase::Move, to);
+            idle_pen_frame(&mut h, Phase::Up, to);
+            if !shapr {
+                assert!(h.app.session.active_sketch.is_none(), "off: no sketch");
+                continue;
+            }
+            let sid = h.app.session.active_sketch.expect("the stroke opens a sketch");
+            let state = h.app.session.world_state().unwrap();
+            let ss = state.sketch(sid).unwrap();
+            assert!(ss.plane.normal().y.abs() > 0.999, "the front view faces XZ");
+            assert_eq!(ss.sketch.curves.len(), 1, "the stroke is its first line");
+        }
+    }
+
+    /// Pen and touch modeling: a finger tap selects the face under it, a double-tap the whole body.
+    #[test]
+    fn touch_modeling_finger_tap_selects_a_face_and_double_tap_the_body() {
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        h.app.preferences.shapr_mode = true;
+        let top = screen(&mut h, [5.0, 5.0, 10.0]);
+        finger_tap(&mut h, top, 1);
+        h.frames(40);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
+        h.app.run("select.set", json!({"items": []})).unwrap();
+        finger_tap(&mut h, top, 2);
+        finger_tap(&mut h, top, 3);
+        h.frames(30);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Body { .. }]), "{:?}", h.app.session.selection);
+        assert!(h.app.session.active_sketch.is_none(), "a double-tap selects, it does not sketch");
+    }
+
+    /// Pen and touch modeling: dragging a selected face's arrow starts Offset Face with the
+    /// distance pulled, and the selected body's triad starts Move.
+    #[test]
+    fn touch_modeling_handles_start_offset_face_and_move() {
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        h.app.preferences.shapr_mode = true;
+        let face = crate::dialogs::face_sel_on(&h.app.session, None, Vec3::new(5.0, 5.0, 10.0)).unwrap();
+        h.app.run("select.set", json!({"items": [face]})).unwrap();
+        h.frames(2);
+        let g = crate::touch_modeling::selection_gizmo(&h.app).expect("a face shows an arrow");
+        assert_eq!(g.kind, crate::touch_modeling::SelectionGizmoKind::FacePull);
+        assert!(g.dir.z > 0.999, "the top face pulls up");
+        let actions: Vec<_> = crate::touch_modeling::contextual_actions(&h.app).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(actions.first(), Some(&"solid.offset_face"), "{actions:?}");
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let base = proj.to_screen(g.base).unwrap();
+        let tip = proj.to_screen(g.base + g.dir).unwrap();
+        let along = (tip - base).normalized();
+        let grab = base + along * 30.0;
+        assert!(crate::touch_modeling::selection_handle_at(&h.app, &proj, grab));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(grab), button(grab, true)]);
+        for step in 1..=6 {
+            h.frame_with(vec![egui::Event::PointerMoved(grab + along * (10.0 * step as f32))]);
+        }
+        let end = grab + along * 60.0;
+        h.frame_with(vec![button(end, false)]);
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("the drag opens Offset Face");
+        assert_eq!(d.command(), Some("solid.offset_face"));
+        let value: f64 = d.primary().map(|(_, _, v)| v.trim_end_matches(" mm").trim().to_string()).unwrap().parse().unwrap_or(0.0);
+        assert!(value > 0.5, "the pull sets a distance: {value}");
+        assert!(crate::touch_modeling::selection_gizmo(&h.app).is_none(), "no arrow while the command is open");
+        crate::dialogs::cancel(&mut h.app);
+
+        h.app.run("select.set", json!({"items": [Sel::Body { name: "Body1".into() }]})).unwrap();
+        h.frames(2);
+        assert!(crate::touch_modeling::body_triad(&h.app).is_some(), "a selected body shows the Move triad");
     }
 
     #[test]

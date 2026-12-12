@@ -134,6 +134,10 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             };
             (plane.to_world(centre), Some(plane.normal()))
         }
+        // Offset Face also pulls a curved face, along its exact normal at the pick (touch handle).
+        Sel::Face { body, index, point } if matches!(d.kind, Kind::OffsetFaces { .. }) => {
+            (*point, crate::dialogs::face_handle_normal(&app.session, body, *index, *point))
+        }
         Sel::Face { body, index, point } => (*point, crate::dialogs::planar_face(&app.session, body, *index).map(|(_, n)| n)),
         Sel::Edge { body, index, point } => (*point, st.body(body).and_then(|b| edge_bisector(&edge_sides(&b.mesh(), *index, *point)?))),
         Sel::Vertex { point, .. } => (*point, None),

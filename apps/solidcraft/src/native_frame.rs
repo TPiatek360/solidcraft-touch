@@ -815,6 +815,21 @@ fn quiet_window_move(smooth_window_drag: bool) -> bool {
     smooth_window_drag
 }
 
+
+/// Whether Windows says pointer `id` (a `WM_POINTER` contact, which winit hands on as a touch
+/// with the same id) is a pen. winit 0.30 reports a pen as a touch; this tells the two apart so
+/// the app's pointer stream keeps the pen's source (docs/input-sources.md). `false` for an id
+/// Windows no longer knows (asked after its contact ended) or a non-pen.
+pub fn pointer_is_pen(id: u64) -> bool {
+    use windows_sys::Win32::UI::Input::Pointer::GetPointerType;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{POINTER_INPUT_TYPE, PT_PEN};
+    let Ok(id) = u32::try_from(id) else { return false };
+    let mut kind: POINTER_INPUT_TYPE = 0;
+    // SAFETY: `kind` is a valid place for the type; for an unknown id the call fails and writes nothing.
+    let known = unsafe { GetPointerType(id, &mut kind) } != 0;
+    known && kind == PT_PEN
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

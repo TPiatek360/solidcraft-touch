@@ -114,6 +114,9 @@ struct State {
     turned: f64,
     /// A head-on arrow: where the press was, the arrow's screen direction and mm per pixel.
     head_on: Option<(Pos2, egui::Vec2, f64)>,
+    /// The drag began from the view's own press ([`show_from_viewport`]), not this triad's widget:
+    /// it ends when the primary button is up.
+    viewport_owned: bool,
 }
 
 const DIRS: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
@@ -133,6 +136,8 @@ thread_local! {
     static LAST: RefCell<Option<(Vec3, f64, [Vec3; 3])>> = const { RefCell::new(None) };
     /// The next triad drawn leaves a press it is not already dragging to what lies under it.
     static YIELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next triad drawn takes its drag from the view's press ([`show_from_viewport`]).
+    static FROM_VIEWPORT: std::cell::Cell<Option<Option<Pos2>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Make the next [`show`] give way: a press goes to what lies under it; a drag carries on.
@@ -339,6 +344,27 @@ fn snap_plane(delta: Vec3, basis: [Vec3; 2], step: f64, free: bool) -> Vec3 {
 }
 
 /// Discard a suspended pointer gesture without reporting a final model change.
+/// Whether triad `id` is in a drag that began from the view's own press.
+pub(crate) fn viewport_dragging(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp::<State>(id).is_some_and(|s| s.viewport_owned))
+}
+
+/// As [`show`], for a triad the view shows over a selection (touch modeling's selected body): a
+/// pen lands on a handle with no hover before it, so the view's press (`press`, where the
+/// primary button went down this drag) starts the drag on the handle under it.
+pub(crate) fn show_from_viewport(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    id: egui::Id,
+    t: &Triad,
+    step: f64,
+    press: Option<Pos2>,
+) -> Option<Drag> {
+    FROM_VIEWPORT.with(|v| v.set(Some(press)));
+    show_with(ui, painter, proj, id, t, step, false, false)
+}
+
 pub(crate) fn cancel(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<State>(id));
 }
@@ -432,16 +458,19 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
         }
     }
     let state: Option<State> = ui.data(|d| d.get_temp(id));
+    let viewport = FROM_VIEWPORT.with(|v| v.take());
+    let owned = state.is_some_and(|s| s.viewport_owned);
     let (pointer, press) = ui.input(|i| {
         let press = i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten();
-        (i.pointer.hover_pos(), press)
+        (i.pointer.hover_pos().or_else(|| i.pointer.interact_pos().filter(|_| owned)), press)
     });
+    let direct = if state.is_none() { viewport.flatten().and_then(|from| hit(&sh, from).map(|h| (h, from))) } else { None };
     // egui starts a drag after the pointer has moved. Pick the handle under the
     // original press so that a fast first move cannot switch the constraint.
     let yielding = YIELD.with(|y| y.replace(false));
     let hovered =
         if state.is_none() && !yielding { press.or(pointer).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
-    let active = state.map(|s| s.handle).or(hovered);
+    let active = state.map(|s| s.handle).or(direct.map(|(h, _)| h)).or(hovered);
     let hot = |h: Handle| active == Some(h);
     let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.axes()[i.min(2)] };
     for (i, pts) in &sh.rings {
@@ -490,10 +519,11 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
         return None;
     };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    let r = (viewport.is_none() && !owned).then(|| crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag()));
+    let (r_started, r_dragged, r_stopped) = r.as_ref().map_or((false, false, false), |r| (r.drag_started(), r.dragged(), r.drag_stopped()));
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
     let free = crate::tool_modifiers::manipulator_free();
-    if state.is_some() || r.dragged() || r.drag_started() {
+    if state.is_some() || direct.is_some() || r_dragged || r_started {
         crate::tool_modifiers::set_manipulator_dragging(true);
     }
     let view = proj.ray(sh.ball).1;
@@ -505,14 +535,16 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
     let mut st = match state {
         Some(s) => s,
         None => {
-            if !r.drag_started() {
+            let (h, from) = if let Some(found) = direct {
+                found
+            } else if r_started {
+                (hovered?, ui.input(|i| i.pointer.press_origin()).unwrap_or(p))
+            } else {
                 click(pressed());
                 return None;
-            }
-            let h = hovered?;
-            let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+            };
             let c = t.center;
-            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None };
+            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None, viewport_owned: direct.is_some() };
             match h {
                 Handle::Axis(i) => match sh.arrows.iter().find(|a| a.0 == i).and_then(|a| a.3) {
                     Some(dir) => s.head_on = Some((from, dir, mm_per_px(proj, c)?)),
@@ -529,7 +561,7 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
             s
         }
     };
-    let done = r.drag_stopped() || !r.dragged() && !started;
+    let done = if st.viewport_owned { !ui.input(|i| i.pointer.primary_down()) } else { r_stopped || !r_dragged && !started };
     // The frame's events can hold the release and further movement — the hand keeps moving as
     // the button goes up, or input queued during a busy frame — and `p` is already past the
     // release then. The release event itself carries where the button was let go (#8265): take

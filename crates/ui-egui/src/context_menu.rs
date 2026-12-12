@@ -2477,6 +2477,12 @@ fn alignment_items(selection: &[Sel]) -> Vec<Item> {
     ]
 }
 
+/// Sketch constraint and entity actions for the current selection (shared with the Pencil
+/// contextual action bar).
+pub(crate) fn sketch_constraint_items(app: &SolveApp) -> Vec<Item> {
+    sketch_entity_items(app).into_iter().filter(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect()
+}
+
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {

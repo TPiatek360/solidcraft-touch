@@ -512,6 +512,7 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+pub(crate) mod touch_modeling;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -6028,8 +6029,9 @@ impl SolveApp {
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
 
-    /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
-    /// web app only; then the usual hook. The desktop app calls this before each frame.
+    /// Take in the platform's raw pointer events, then the usual hook. The desktop app calls this
+    /// before each frame. Pencil mode's finger filtering runs here only while Pencil mode or Pen
+    /// and touch modeling is on (a touchscreen PC's pen and fingers).
     pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         if input.lost {
             select_other::cancel_area_chip_touch(self, raw);
@@ -6040,6 +6042,9 @@ impl SolveApp {
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let taps = self.pointers.begin_frame(input, &raw.events);
+        if pencil::enabled(self) {
+            pencil::filter(self, ctx, raw, &taps);
+        }
         pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
         self.pen_line_input(&taps);

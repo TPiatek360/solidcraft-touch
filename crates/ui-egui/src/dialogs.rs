@@ -4489,6 +4489,28 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
     found
 }
 
+/// The axis a face's touch handle pulls along: a flat face's normal, else the exact normal at the
+/// point of the face nearest `point` (the kernel's closest point on the trimmed face). The last
+/// curved-face answer is kept: the handle is painted every frame.
+pub(crate) fn face_handle_normal(s: &Session, body: &str, index: usize, point: Vec3) -> Option<Vec3> {
+    if let Some((_, normal)) = planar_face(s, body, index) {
+        return Some(normal);
+    }
+    type NormalCache = (std::sync::Weak<solidcraft_engine::doc::ModelState>, String, usize, Vec3, Option<Vec3>);
+    thread_local! { static FACE_HANDLE_NORMAL: std::cell::RefCell<Option<NormalCache>> = const { std::cell::RefCell::new(None) }; }
+    let state = crate::open_meshing::session_world(s);
+    let same = |(st, name, i, p, _): &NormalCache| std::ptr::eq(st.as_ptr(), std::sync::Arc::as_ptr(&state)) && name == body && *i == index && *p == point;
+    if let Some(found) = FACE_HANDLE_NORMAL.with(|cache| cache.borrow().as_ref().filter(|c| same(c)).map(|c| c.4)) {
+        return found;
+    }
+    let normal = state.body(body).and_then(|b| {
+        let on = solidcraft_kernel::point_closest(point, &b.body, solidcraft_kernel::Members::Faces(&[index])).ok().flatten()?.to;
+        b.body.face_normal_at(index, on).ok().flatten()
+    });
+    FACE_HANDLE_NORMAL.with(|cache| *cache.borrow_mut() = Some((std::sync::Arc::downgrade(&state), body.into(), index, point, normal)));
+    normal
+}
+
 /// [`planar_face`] of one body, without the cache.
 fn face_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<(Vec3, Vec3)> {
     use solidcraft_kernel::api::record::brep::Surface;
@@ -8127,6 +8149,18 @@ fn make_new_body(d: &mut Dialog) {
     *operation = 0;
     *auto_op = false;
     targets::clear(d);
+}
+
+/// Extrude's operation chosen from the touch tool strip: `None` gives the choice back to the
+/// window (Auto), `Some` is one of [`OPS`] chosen by hand, as the window's own operation row does.
+pub(crate) fn choose_extrude_operation(d: &mut Dialog, choice: Option<usize>) {
+    let Kind::Extrude { operation, auto_op, smart, .. } = &mut d.kind else { return };
+    *auto_op = choice.is_none();
+    let Some(choice) = choice.filter(|c| *c < OPS.len()) else { return };
+    *operation = choice;
+    smart.point_cut = OPS.get(choice) == Some(&"cut") && !smart.manual_dir;
+    d.op_auto.manual = true;
+    targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, choice);
 }
 
 fn enter_applies(d: &Dialog) -> bool {

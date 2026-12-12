@@ -16,6 +16,8 @@ macro_rules! pen_preferences {
             /// sketch; short finger taps select on lift, finger drags navigate, and a finger double-tap
             /// on a flat face starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
             pencil_mode: bool = false, PAGE_PEN;
+            /// Pen and touch modeling with selection actions, direct handles and tablet value controls.
+            shapr_mode: bool = false, PAGE_PEN;
             /// Axis-view twist step; Off keeps rotation free.
             touch_twist_snap: TouchTwistSnap = TouchTwistSnap::Ninety, PAGE_PEN;
             /// Two-finger touchscreen rotation is opt-in.

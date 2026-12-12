@@ -73,7 +73,7 @@ fn ends(r: &Value) -> Option<(solidcraft_kernel::api::Vec3, solidcraft_kernel::a
 
 /// Is the readout wanted at all: the preference, a design shown, no Measure tool saying the same.
 fn wanted(app: &SolveApp) -> bool {
-    app.preferences.quick_measure
+    (app.preferences.quick_measure || app.preferences.shapr_mode)
         && !app.home.open
         && !crate::render_workspace::active(app)
         && !app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. }))
