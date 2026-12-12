@@ -49,7 +49,14 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             };
             (plane.to_world(centre), Some(plane.normal()))
         }
-        Sel::Face { body, index, point } => (*point, crate::dialogs::planar_face(&app.session, body, *index).map(|(_, n)| n)),
+        Sel::Face { body, index, point } => {
+            let normal = if matches!(d.kind, Kind::OffsetFaces { .. }) {
+                crate::dialogs::face_handle_normal(&app.session, body, *index, *point)
+            } else {
+                crate::dialogs::planar_face(&app.session, body, *index).map(|(_, n)| n)
+            };
+            (*point, normal)
+        }
         Sel::Edge { body, index, point } => (*point, st.body(body).and_then(|b| edge_bisector(&b.mesh(), *index, *point))),
         Sel::Vertex { point, .. } => (*point, None),
         Sel::SketchCurve { id, sketch } => {

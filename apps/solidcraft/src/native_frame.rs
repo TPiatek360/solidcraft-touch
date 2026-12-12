@@ -31,19 +31,22 @@
 //! off (the default), it keeps drawing during the drag, as before.
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use solidcraft_ui_egui::pencil::PlatformTaps;
 use solidcraft_ui_egui::titlebar;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_INFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GCLP_HICON, GCLP_HICONSM, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IMAGE_ICON, IsIconic, IsZoomed, LR_DEFAULTCOLOR,
-    LoadImageW, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SetWindowLongPtrW, WINDOWPLACEMENT, WM_GETDPISCALEDSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WNDPROC, WS_THICKFRAME,
+    LoadImageW, PT_PEN, PT_TOUCH, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SetWindowLongPtrW, WINDOWPLACEMENT, WM_GETDPISCALEDSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WNDPROC, WS_THICKFRAME,
 };
 // windows-sys has SetClassLongPtrW only on 64-bit targets; on 32-bit Windows it is SetClassLongW.
 #[cfg(target_pointer_width = "64")]
@@ -115,13 +118,129 @@ fn exe_icon(metric: i32, dpi: u32) -> Option<windows_sys::Win32::Foundation::HAN
 
 /// The window procedure ours replaced (winit's), as an address; 0 before [`install`].
 static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+/// Whether the custom titlebar resize border and DPI-size handling are active.
+static CUSTOM_TITLEBAR: AtomicBool = AtomicBool::new(false);
+/// Pending Windows pen/touch pointer observations for the next egui frame.
+static POINTER_TAPS: Mutex<PointerTapState> = Mutex::new(PointerTapState::new());
 
-/// Answer the main window's hit test and DPI-size questions from now on. Call it once, on the
-/// thread that created the window (eframe's app creator). `false` if it isn't a Win32 window.
-pub fn install(window: &impl HasWindowHandle) -> bool {
+/// Windows `WM_POINTER*` pen and touch contact state between frames, in physical client pixels.
+#[derive(Default)]
+struct PointerTapState {
+    pen_contact: Option<u32>,
+    pen_press_px: Option<(i32, i32)>,
+    pen_release_px: Option<(i32, i32)>,
+    pen_cancelled: bool,
+    finger_down_px: Option<(i32, i32)>,
+    stylus: Vec<egui::TouchId>,
+}
+
+impl PointerTapState {
+    const fn new() -> Self {
+        Self { pen_contact: None, pen_press_px: None, pen_release_px: None, pen_cancelled: false, finger_down_px: None, stylus: Vec::new() }
+    }
+
+    fn note_pen_down(&mut self, id: u32, x: i32, y: i32) {
+        self.pen_contact = Some(id);
+        self.pen_press_px = Some((x, y));
+        let touch_id = egui::TouchId::from(u64::from(id));
+        if self.stylus.len() < 16 && !self.stylus.contains(&touch_id) {
+            self.stylus.push(touch_id);
+        }
+    }
+
+    fn note_pen_up(&mut self, id: u32, x: i32, y: i32) {
+        if self.pen_contact == Some(id) {
+            self.pen_contact = None;
+            self.pen_release_px = Some((x, y));
+        }
+    }
+
+    fn cancel_pointer(&mut self, id: u32) {
+        if self.pen_contact == Some(id) {
+            self.pen_contact = None;
+            self.pen_press_px = None;
+            self.pen_release_px = None;
+            self.pen_cancelled = true;
+        }
+    }
+
+    fn note_finger_down(&mut self, x: i32, y: i32) {
+        self.finger_down_px = Some((x, y));
+    }
+
+    fn take(&mut self, pixels_per_point: f32) -> PlatformTaps {
+        let to_points = |(x, y)| px_to_points(x, y, pixels_per_point);
+        PlatformTaps {
+            pen_press: self.pen_press_px.take().and_then(to_points),
+            pen_release: self.pen_release_px.take().and_then(to_points),
+            finger_down: self.finger_down_px.take().and_then(to_points),
+            pen_down: self.pen_contact.is_some(),
+            stylus: std::mem::take(&mut self.stylus),
+            native_touch: true,
+            pen_cancelled: std::mem::take(&mut self.pen_cancelled),
+        }
+    }
+}
+
+fn px_to_points(x: i32, y: i32, pixels_per_point: f32) -> Option<egui::Pos2> {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    Some(egui::pos2(x as f32 / pixels_per_point, y as f32 / pixels_per_point))
+}
+
+/// Take the Windows pen and touch pointer observations accumulated since the last frame.
+pub fn take_platform_taps(pixels_per_point: f32) -> PlatformTaps {
+    let Ok(mut state) = POINTER_TAPS.lock() else {
+        return PlatformTaps::default();
+    };
+    state.take(pixels_per_point)
+}
+
+fn observe_pointer(hwnd: HWND, msg: u32, wparam: WPARAM) {
+    let pointer_id = (wparam & 0xFFFF) as u32;
+    if msg == WM_POINTERCAPTURECHANGED {
+        if let Ok(mut state) = POINTER_TAPS.lock() {
+            state.cancel_pointer(pointer_id);
+        }
+        return;
+    }
+    // SAFETY: `info` is zero-initialized and `GetPointerInfo` writes a `POINTER_INFO` for
+    // `pointer_id` if valid; `ScreenToClient` converts its screen-pixel point to client pixels
+    // relative to the live `hwnd`.
+    let (pointer_type, pt) = unsafe {
+        let mut info: POINTER_INFO = std::mem::zeroed();
+        if GetPointerInfo(pointer_id, &mut info) == 0 {
+            return;
+        }
+        let mut pt = POINT { x: info.ptPixelLocation.x, y: info.ptPixelLocation.y };
+        if ScreenToClient(hwnd, &mut pt) == 0 {
+            return;
+        }
+        (info.pointerType, pt)
+    };
+    let Ok(mut state) = POINTER_TAPS.lock() else {
+        return;
+    };
+    if pointer_type == PT_PEN {
+        match msg {
+            WM_POINTERDOWN => state.note_pen_down(pointer_id, pt.x, pt.y),
+            WM_POINTERUP => state.note_pen_up(pointer_id, pt.x, pt.y),
+            _ => {}
+        }
+    } else if pointer_type == PT_TOUCH && msg == WM_POINTERDOWN {
+        state.note_finger_down(pt.x, pt.y);
+    }
+}
+
+/// Answer the main window's hit test, DPI-size questions, and Windows pen/touch pointer
+/// observations from now on. Call it once, on the thread that created the window (eframe's app
+/// creator). `false` if it isn't a Win32 window.
+pub fn install(window: &impl HasWindowHandle, custom_titlebar: bool) -> bool {
     let Ok(handle) = window.window_handle() else { return false };
     let RawWindowHandle::Win32(w) = handle.as_raw() else { return false };
     let hwnd = w.hwnd.get() as HWND;
+    CUSTOM_TITLEBAR.store(custom_titlebar, Ordering::Relaxed);
     if PREVIOUS.load(Ordering::SeqCst) != 0 {
         return false;
     }
@@ -150,14 +269,18 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     // SAFETY: the arguments are the message as Windows delivered it to this window.
     let call_previous = || unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
     match msg {
-        WM_NCHITTEST => {
+        WM_POINTERDOWN | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            observe_pointer(hwnd, msg, wparam);
+            call_previous()
+        }
+        WM_NCHITTEST if CUSTOM_TITLEBAR.load(Ordering::Relaxed) => {
             let default = call_previous();
             // Screen coordinates, signed (monitors left of or above the primary one).
             let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
             // The border, else what winit and the system say (`HTCLIENT` everywhere else).
             border_hit(hwnd, x, y).map_or(default, |hit| hit as LRESULT)
         }
-        WM_GETDPISCALEDSIZE => {
+        WM_GETDPISCALEDSIZE if CUSTOM_TITLEBAR.load(Ordering::Relaxed) => {
             let new_dpi = wparam as u32;
             // SAFETY: for this message lParam points to a SIZE the system reads back.
             match (resizable(hwnd) && !snapped(hwnd), client_size(hwnd), unsafe { (lparam as *mut SIZE).as_mut() }) {
@@ -335,5 +458,39 @@ mod tests {
         assert!(!differs_in_size(rect(2187, 133, 1500, 1000), rect(267, 133, 1500, 1000)));
         assert!(differs_in_size(rect(1920, 0, 1280, 1380), rect(267, 133, 1500, 1000)));
         assert!(differs_in_size(rect(0, 0, 1500, 1380), rect(0, 0, 1500, 1000)));
+    }
+
+    #[test]
+    fn pointer_tap_state_tracks_pen_and_finger_per_frame() {
+        let mut state = PointerTapState::new();
+        state.note_pen_down(7, 300, 150);
+        state.note_finger_down(600, 300);
+        let first = state.take(1.5);
+        assert_eq!(first.pen_press, Some(egui::pos2(200.0, 100.0)));
+        assert_eq!(first.pen_release, None);
+        assert_eq!(first.finger_down, Some(egui::pos2(400.0, 200.0)));
+        assert!(first.pen_down);
+
+        // Unrelated pointer release does not end the active pen contact.
+        state.note_pen_up(99, 10, 10);
+        state.note_pen_up(7, 306, 153);
+        let second = state.take(1.5);
+        assert_eq!(second.pen_press, None);
+        assert_eq!(second.pen_release, Some(egui::pos2(204.0, 102.0)));
+        assert_eq!(second.finger_down, None);
+        assert!(!second.pen_down);
+    }
+
+    #[test]
+    fn pointer_capture_cancel_clears_active_pen_contact() {
+        let mut state = PointerTapState::new();
+        state.note_pen_down(42, 100, 200);
+        state.cancel_pointer(42);
+        let taps = state.take(2.0);
+        assert_eq!(taps.pen_press, None);
+        assert_eq!(taps.pen_release, None);
+        assert!(!taps.pen_down);
+        assert_eq!(px_to_points(100, 200, 0.0), None);
+        assert_eq!(px_to_points(100, 200, f32::NAN), None);
     }
 }

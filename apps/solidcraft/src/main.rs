@@ -418,7 +418,11 @@ impl eframe::App for App {
             // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
         }
-        self.solve.raw_input_hook(raw);
+        #[cfg(target_os = "windows")]
+        let taps = native_frame::take_platform_taps(ctx.pixels_per_point());
+        #[cfg(not(target_os = "windows"))]
+        let taps = solidcraft_ui_egui::pencil::PlatformTaps::default();
+        self.solve.raw_input_hook_with_taps(ctx, raw, taps);
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1664,8 +1668,10 @@ fn main() -> eframe::Result {
                     solidcraft_engine::note!("SolidCraft window: no class icon; the taskbar may show a generic one");
                 }
                 // The OS hit test offers the resize border, at the window's DPI, from the first
-                // message (#1381).
-                app.native_resize_border = custom_titlebar && native_frame::install(cc);
+                // message (#1381), and the window procedure observes Windows pen/touch pointer
+                // events for Pencil mode.
+                let frame_installed = native_frame::install(cc, custom_titlebar);
+                app.native_resize_border = custom_titlebar && frame_installed;
                 if custom_titlebar && !app.native_resize_border {
                     solidcraft_engine::note!("SolidCraft window: no native resize border; egui edge zones instead");
                 }

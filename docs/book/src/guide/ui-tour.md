@@ -83,11 +83,16 @@ view.
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
   (see [Troubleshooting](troubleshooting.md)).
-  In the web app, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
+  In the Windows and web apps, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
   Apple Pencil and your fingers. A pen tap adds an item to the selection or removes it. A pen
   double-tap selects the item's whole body, or its whole sketch. A pen tap on empty space clears
   the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
   starts a sketch on it. Buttons and panels take finger taps as usual.
+  **Pen and touch modeling** on the same Preferences page also shows actions for the current
+  selection. Drag a profile, face, or edge handle to preview a change, or select a body and drag
+  its Move/Copy triad. Tap the value in the tool strip to open the keypad. Apply commits
+  the preview, and Cancel discards it. While holding the pen down during model box selection,
+  tap a filter with a finger to choose bodies, faces, or edges.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
   With the **Fusion** preset and two-finger pan enabled, hold **Shift** while scrolling with
   two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns

@@ -2912,6 +2912,29 @@ pub fn planar_face(s: &Session, body: &str, face: usize) -> Option<(Vec3, Vec3)>
     found
 }
 
+/// The face's manipulation axis. Cache the exact curved-face query for the selected point;
+/// painting the handle must not repeat a kernel query every frame.
+pub(crate) fn face_handle_normal(s: &Session, body: &str, index: usize, point: Vec3) -> Option<Vec3> {
+    if let Some((_, normal)) = planar_face(s, body, index) {
+        return Some(normal);
+    }
+    type NormalCache = (std::sync::Arc<solidcraft_engine::doc::ModelState>, String, usize, Vec3, Option<Vec3>);
+    thread_local! { static FACE_HANDLE_NORMAL: std::cell::RefCell<Option<NormalCache>> = const { std::cell::RefCell::new(None) }; }
+    let state = crate::open_meshing::session_world(s);
+    if let Some(found) = FACE_HANDLE_NORMAL.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(st, name, i, p, _)| std::sync::Arc::ptr_eq(st, &state) && name == body && *i == index && *p == point)
+            .map(|(_, _, _, _, normal)| *normal)
+    }) {
+        return found;
+    }
+    let normal = state.body(body).and_then(|b| b.body.face_normal_near(index, point));
+    FACE_HANDLE_NORMAL.with(|cache| *cache.borrow_mut() = Some((state, body.into(), index, point, normal)));
+    normal
+}
+
 /// [`planar_face`] of one body, without the cache.
 fn face_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<(Vec3, Vec3)> {
     use solidcore_record::brep::Surface;
@@ -5151,6 +5174,16 @@ fn make_new_body(d: &mut Dialog) {
     *auto_op = false;
     for input in d.inputs.iter_mut().filter(|i| i.label == EXTRUDE_TARGETS) {
         input.items.clear();
+    }
+}
+
+pub(crate) fn choose_extrude_operation(d: &mut Dialog, choice: Option<usize>) {
+    let Kind::Extrude { operation, auto_op, smart, .. } = &mut d.kind else { return };
+    *auto_op = choice.is_none();
+    smart.latch = None;
+    if let Some(choice) = choice {
+        *operation = choice;
+        set_extrude_targets(&mut d.inputs, &mut d.active, &mut d.extra, choice);
     }
 }
 

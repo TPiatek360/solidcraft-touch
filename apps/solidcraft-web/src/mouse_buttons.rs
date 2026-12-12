@@ -71,6 +71,7 @@ pub struct Tracker {
     pen_release: Option<Pos2>,
     /// Position of a pen press awaiting the next frame.
     pen_press: Option<Pos2>,
+    pen_cancelled: bool,
     /// Where a finger last went down on the canvas, for the next frame. eframe runs a frame on
     /// `pointerdown` before the touch events arrive, so the app learns of a finger from here.
     finger_down: Option<Pos2>,
@@ -120,6 +121,7 @@ impl Tracker {
     fn cancel_pen(&mut self, id: Option<i32>) {
         if id.is_none() || self.pen_contact == id {
             self.pen_contact = None;
+            self.pen_cancelled = true;
             self.pen_release = None;
             self.pen_press = None;
         }
@@ -235,6 +237,8 @@ pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw
         finger_down: tracker.take_finger_down(),
         pen_down: tracker.pen_contact.is_some(),
         stylus: std::mem::take(&mut tracker.stylus),
+        pen_cancelled: std::mem::take(&mut tracker.pen_cancelled),
+        ..Default::default()
     };
     let Some(observed) = tracker.take() else { return taps };
     let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).unwrap_or_default();

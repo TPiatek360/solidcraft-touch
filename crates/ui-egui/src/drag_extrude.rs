@@ -72,7 +72,7 @@ pub fn started(app: &SolveApp) -> bool {
 /// Note a press at `at` when it is on a planar face or a profile.
 pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
     app.viewport.drag_extrude.gesture = None;
-    if !app.preferences.direct_interaction {
+    if !app.preferences.direct_interaction && !crate::pencil::enabled(app) {
         return;
     }
     let hits = crate::viewport::pick(app, proj, at);
@@ -176,6 +176,9 @@ pub fn tick(app: &mut SolveApp) {
 
 /// The step of the last pull, for the value box next to the distance.
 pub fn step_note(app: &SolveApp) -> Option<String> {
+    if app.preferences.shapr_mode {
+        return None;
+    }
     let step = app.viewport.drag_extrude.last_step?;
     Some(format!("Step {}", crate::canvas::format_len(&app.session.doc, step)))
 }
@@ -183,6 +186,9 @@ pub fn step_note(app: &SolveApp) -> Option<String> {
 /// The ladder of steps beside the pointer while pulling: the one in use between its neighbours.
 /// It sits below the pointer, clear of the distance box at the arrow tip.
 pub fn show(app: &SolveApp, painter: &egui::Painter) {
+    if app.preferences.shapr_mode {
+        return;
+    }
     let Some(g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.started) else { return };
     let t = solidcraft_theme::Tokens::get();
     let now = nearest_step(g.step);

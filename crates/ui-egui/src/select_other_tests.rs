@@ -31,6 +31,7 @@ fn select_other_feedback_is_local_when_the_browser_hover_expires() {
         revision: h.app.session.revision,
         dialog: false,
         include_hidden: h.app.preferences.select_other_hidden,
+        pen: false,
         held: Default::default(),
     });
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };

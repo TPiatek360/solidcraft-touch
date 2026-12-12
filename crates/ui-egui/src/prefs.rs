@@ -2102,6 +2102,8 @@ preference_settings! {
     /// sketch; finger touches in the view only navigate, and a finger double-tap on a flat face
     /// starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
     pencil_mode: bool = false, PAGE_SKETCH;
+    /// Pen and touch modeling with selection actions, direct handles and tablet value controls.
+    shapr_mode: bool = false, PAGE_SKETCH;
     /// Prefer movable sketch points on exact selection ties; off keeps point insertion order.
     prefer_free_sketch_points: bool = true, PAGE_SKETCH;
     /// Opt in to displaying and selecting drawn 3D curve nodes as construction references.

@@ -512,8 +512,10 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
                 (&[ctrl, click], toggle),
             ],
         );
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "windows"))]
         check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_mode_tip"), &mut app.preferences.pencil_mode);
+        #[cfg(any(target_arch = "wasm32", target_os = "windows"))]
+        check(ui, "shapr_mode", "prefs.touch_modeling", Some("prefs.touch_modeling_help"), &mut app.preferences.shapr_mode);
         check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points);
         check(
             ui,

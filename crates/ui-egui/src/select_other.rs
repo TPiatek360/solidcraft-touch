@@ -67,6 +67,7 @@ pub struct Popup {
     revision: u64,
     dialog: bool,
     include_hidden: bool,
+    pen: bool,
     /// The keys held at the press or click that opened it.
     held: Held,
 }
@@ -401,21 +402,17 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: Held) -> bool {
 
 fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
     let (rows, total) = rows_capped(app, proj, at, app.preferences.select_other_hidden);
+    open_rows(app, at, held, (rows, total), app.preferences.select_other_hidden, false)
+}
+
+fn open_rows(app: &mut SolveApp, at: Pos2, held: Held, (rows, total): (Vec<Row>, usize), include_hidden: bool, pen: bool) -> bool {
     close(app);
     if rows.is_empty() {
         app.set_status("Nothing to select here", false);
         return false;
     }
-    app.viewport.select_other.popup = Some(Popup {
-        at,
-        rows,
-        total,
-        hovered: None,
-        revision: app.session.revision,
-        dialog: app.dialog.is_some(),
-        include_hidden: app.preferences.select_other_hidden,
-        held,
-    });
+    app.viewport.select_other.popup =
+        Some(Popup { at, rows, total, hovered: None, revision: app.session.revision, dialog: app.dialog.is_some(), include_hidden, pen, held });
     true
 }
 
@@ -435,7 +432,7 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return Err("Select Other is not open".into()) };
     let at = p.at;
     let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
-    let (add, toggle) = (add || opened_add, toggle || opened_toggle);
+    let (add, toggle) = (add || opened_add || p.pen, toggle || opened_toggle || p.pen);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
     close(app);
     apply(app, &row, add, toggle);
@@ -502,6 +499,33 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 // Press and hold, and click cycling (called by the viewport)
 // ---------------------------------------------------------------------------------------------
 
+/// Open the overlap chooser for competing foreground picks. A body's own face under an edge
+/// and a curve's own point handles are ordinary picking, so those alone don't interrupt a tap.
+pub(crate) fn open_if_pen_ambiguous(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    let list = rows_capped(app, proj, pos, false);
+    let (mut curves, mut points, mut edges, mut vertices, mut profiles, mut faces) = (0, 0, 0, 0, 0, 0);
+    for r in &list.0 {
+        match r.sel {
+            Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => curves += 1,
+            Sel::SketchPoint { .. } | Sel::ExternalSketchPoint { .. } => points += 1,
+            Sel::Edge { .. } => edges += 1,
+            Sel::Vertex { .. } => vertices += 1,
+            Sel::Profile { .. } => profiles += 1,
+            Sel::Face { .. } => faces += 1,
+            _ => {}
+        }
+    }
+    let ambiguous = curves >= 2
+        || points >= 2
+        || edges >= 2
+        || vertices >= 2
+        || profiles >= 2
+        || faces >= 2
+        || (curves >= 1 && edges + vertices >= 1)
+        || (profiles >= 1 && faces + edges >= 1 && curves + points == 0);
+    ambiguous && open_rows(app, pos, Held::default(), list, false, true)
+}
+
 /// Follow a left press held still in the viewport; open the list when it has been held long
 /// enough. True while the press belongs to Select Other (the viewport must not also click,
 /// drag or box-select with it).
@@ -556,7 +580,7 @@ fn active_popup(app: &SolveApp) -> Option<&Popup> {
     app.viewport.select_other.popup.as_ref().filter(|p| {
         p.revision == app.session.revision
             && p.dialog == app.dialog.is_some()
-            && p.include_hidden == app.preferences.select_other_hidden
+            && (p.pen || p.include_hidden == app.preferences.select_other_hidden)
             && app.tool.is_none()
     })
 }
@@ -633,14 +657,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let mut hovered = None;
     let mut picked = None;
+    let mut through = false;
     let screen = ctx.content_rect();
     let margins = crate::ui_kit::Menu::frame().total_margin().sum();
     let width = crate::ui_kit::LIST_W.min(screen.width());
     let w = (width - margins.x).max(0.0);
-    let header = 20.0;
+    let header = if p.pen { 44.0 } else { 20.0 };
+    let row_height = if p.pen { 44.0 } else { ROW_HEIGHT };
     let gap = vec2(12.0, 12.0);
     let at = pos2(p.at.x.clamp(screen.left(), screen.right()), p.at.y.clamp(screen.top(), screen.bottom()));
-    let rows_height = p.rows.len() as f32 * ROW_HEIGHT;
+    let rows_height = p.rows.len() as f32 * row_height;
     let overhead = header + margins.y;
     let scroll_height = (screen.height() - overhead).max(0.0);
     let size = vec2(width, overhead + rows_height.min(scroll_height));
@@ -653,20 +679,25 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // Area remembers the preceding list's size, which must not limit a longer list.
             ui.set_max_height(size.y);
             crate::ui_kit::Menu::show(ui, width, |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(w, header), Sense::hover());
-                let title = solidcraft_ui_text::tr_label("Select Other").to_uppercase();
-                let title = if p.total > p.rows.len() { format!("{title} · {} / {}", p.rows.len(), p.total) } else { title };
-                ui.painter().text(
-                    pos2(r.left() + 8.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    title,
-                    FontId::proportional(solidcraft_theme::Tokens::get().font_panel),
-                    t.text_dim,
-                );
+                if p.pen {
+                    let key = if p.include_hidden { "prefs.touch_visible_only" } else { "prefs.touch_select_through" };
+                    through = ui.add_sized(vec2(w, header), egui::Button::new(app.tr(key))).clicked();
+                } else {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, header), Sense::hover());
+                    let title = solidcraft_ui_text::tr_label("Select Other").to_uppercase();
+                    let title = if p.total > p.rows.len() { format!("{title} · {} / {}", p.rows.len(), p.total) } else { title };
+                    ui.painter().text(
+                        pos2(r.left() + 8.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        title,
+                        FontId::proportional(solidcraft_theme::Tokens::get().font_panel),
+                        t.text_dim,
+                    );
+                }
                 egui::ScrollArea::vertical().min_scrolled_height(0.0).max_height(scroll_height).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, row) in p.rows.iter().enumerate() {
-                        let (r, resp) = ui.allocate_exact_size(vec2(w, ROW_HEIGHT), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, row_height), Sense::click());
                         crate::scenario::publish_handle(&format!("select_other:{i}"), r.center());
                         if resp.hovered() {
                             hovered = Some(i);
@@ -706,7 +737,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     let (pressed, pointer, mods) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.modifiers));
-    if let Some(i) = picked {
+    if through {
+        if let Some(proj) = projection_now(app) {
+            let include_hidden = !p.include_hidden;
+            let rows = rows_capped(app, &proj, p.at, include_hidden);
+            open_rows(app, p.at, p.held, rows, include_hidden, true);
+        }
+    } else if let Some(i) = picked {
         let held = Held::from_modifiers(mods);
         let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
         let _ = choose(app, i, add, toggle);

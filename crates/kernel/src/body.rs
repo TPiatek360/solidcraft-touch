@@ -1048,6 +1048,15 @@ impl Body {
         solidcore_record::Plane::new(o, u, v)
     }
 
+    /// Outward normal at a point near a picked analytic face, evaluated on the trimmed record.
+    pub fn face_normal_near(&self, index: usize, point: Vec3) -> Option<Vec3> {
+        let point = crate::face_surface(self, index)?.nearest(point)?;
+        let form = self.ops_body()?;
+        let (body, order) = &*form;
+        let [x, y, z] = body.face_normal_at_point(order, index, [point.x, point.y, point.z]).ok()??.value;
+        Some(Vec3::new(x, y, z))
+    }
+
     /// The plane of B-spline face `index` when the kernel finds it flat: SMLib's `IsPlanar` at
     /// the face's own tolerance, with the normal facing out of the material as the face is used
     /// ([`solidcore_ops::Body::face_plane_normal`]), through the face's first vertex. A loft's

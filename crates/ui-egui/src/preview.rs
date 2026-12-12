@@ -715,13 +715,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         (key, id).hash(&mut h);
         key = h.finish();
     }
-    // A Move is drawn as a layer where the view allows it (`move_preview::layered`), and built
-    // where it lands where not: when the view changes between the two, it is computed again.
-    if crate::move_preview::is_move(&cmds) {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (key, crate::move_preview::layered(app)).hash(&mut h);
-        key = h.finish();
-    }
+    key = move_display_key(app, &cmds, key);
     let stream_key = stream_key(&cmds, app.session.revision, colors);
     let tool = as_new_body(&cmds).is_some();
     // What poses the preview, and the design it was computed against: a reader of the pose knows
@@ -768,6 +762,28 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     crate::dialogs_frame::settle_pick(app);
+}
+
+/// Whether a displayed preview has completed for the current dialog parameters.
+pub(crate) fn current(app: &SolveApp, d: &crate::dialogs::Dialog) -> bool {
+    if !d.preview_enabled || !app.preview.active || app.preview.busy || app.preview.error.is_some() {
+        return false;
+    }
+    crate::dialogs::preview_commands(app, d).ok().is_some_and(|cmds| {
+        let key = job_key(&cmds, app.session.revision, colors(app));
+        app.preview.shown_key == Some(move_display_key(app, &cmds, key))
+    })
+}
+
+fn move_display_key(app: &SolveApp, cmds: &[(String, Value)], mut key: u64) -> u64 {
+    // A Move is drawn as a layer where the view allows it (`move_preview::layered`), and built
+    // where it lands where not: when the view changes between the two, it is computed again.
+    if crate::move_preview::is_move(cmds) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, crate::move_preview::layered(app)).hash(&mut h);
+        key = h.finish();
+    }
+    key
 }
 
 /// What tells one preview computation from another: its commands, the document revision they
