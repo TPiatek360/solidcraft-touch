@@ -878,11 +878,13 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     }
 
     // Pencil mode assigns finger gestures to navigation even when the separate preference is off.
-    let touch_enabled = (app.preferences.touchscreen_navigation || crate::pencil::enabled(app))
-        && !crate::pencil::is_pen_down(app)
-        && app.tool.is_none()
-        && app.dialog.is_none()
-        && app.viewport.context_menu.is_none();
+    // There a finger never clicks in the view (`pencil::filter`), so fingers keep orbiting,
+    // panning and zooming while a tool or a command's window is open, as the pen works it.
+    let touch_enabled = if crate::pencil::enabled(app) {
+        !crate::pencil::is_pen_down(app) && app.viewport.context_menu.is_none()
+    } else {
+        app.preferences.touchscreen_navigation && app.tool.is_none() && app.dialog.is_none() && app.viewport.context_menu.is_none()
+    };
     let had_touch = app.viewport.touch.owned;
     let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
 
@@ -4651,6 +4653,28 @@ mod tests {
         events.push(finger(1, Move, 380.0, 350.0));
         touchscreen_frame(&mut app, &ctx, events, &mut time, true);
         assert_eq!(app.cam, before, "a cancelled gesture cannot resume without a new press");
+    }
+
+    #[test]
+    fn shapr_mode_fingers_navigate_while_a_tool_or_window_is_open() {
+        use egui::TouchPhase::{Move, Start};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.shapr_mode = true;
+        let ctx = crate::fonts::test_context();
+        let mut time = 0.0;
+        touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+        app.tool = crate::tools::Tool::for_command("sketch.line");
+        assert!(app.tool.is_some());
+        let before = app.cam;
+        let mut events = pointer(300.0, 300.0, Some(true));
+        events.push(finger(1, Start, 300.0, 300.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        assert!(app.viewport.touch.owned, "a finger takes the view with a tool open");
+        let mut events = pointer(340.0, 320.0, None);
+        events.push(finger(1, Move, 340.0, 320.0));
+        touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+        assert_ne!(app.cam, before, "one finger orbits with a tool open");
+        assert!(app.tool.is_some(), "the tool stays open");
     }
 
     #[test]

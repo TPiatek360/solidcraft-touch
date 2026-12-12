@@ -7850,11 +7850,21 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::pencil::update_selection_pull(app, released_at, true);
     }
     let body_drag_start = selection_drag_start.filter(|&p| on_body_handle(p));
-    // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
+    // Shapr mode: a finger tap selects (a face, a curve), a double-tap the whole body or sketch.
+    // Pencil mode alone: a finger double-tap on a planar face sketches on it (`pencil`).
+    let finger_tap = app.viewport.fingers.tap.take();
     if let Some(p) = app.viewport.fingers.double_tap.take()
         && crate::pencil::enabled(app)
     {
-        crate::pencil::finger_double_tap(app, &proj, p);
+        if app.preferences.shapr_mode {
+            crate::pencil::finger_double_tap_select(app, &proj, p);
+        } else {
+            crate::pencil::finger_double_tap(app, &proj, p);
+        }
+    } else if let Some(p) = finger_tap
+        && app.preferences.shapr_mode
+    {
+        crate::pencil::finger_tap(app, &proj, p);
     }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
@@ -8429,6 +8439,34 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
+    }
+    // Shapr mode: a pen stroke outside any sketch opens one where it starts (on the planar face
+    // under it, else the origin plane facing the view), without turning the view, and the
+    // stroke below then draws in it.
+    if app.preferences.shapr_mode
+        && app.tool.is_none()
+        && app.dialog.is_none()
+        && app.viewport.selection_pull.is_none()
+        && primary_nav.is_none()
+        && mode.is_none()
+        && app.session.active_sketch.is_none()
+        && crate::sketch_view::active_sketch(app).is_none()
+        && !held
+        && !joint_handle_pointer
+        && app.start_after_roll.is_none()
+        && body_drag_start.is_none()
+        && crate::pencil::is_pen_down(app)
+        && crate::pencil::pen_area_selection_origin(app).is_none()
+        && app.viewport.point_drag.is_none()
+        && !crate::drag_extrude::started(app)
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        && rect.contains(a)
+        && !crate::shell::covered(app, a)
+        && !axes.contains(a)
+        && !crate::pencil::selection_handle_at(app, &proj, a)
+    {
+        crate::pencil::auto_start_sketch(app, &proj, a);
     }
     // In Pencil mode while sketching with no tool active, an immediate pen drag on empty space
     // (not claiming a sketch point/curve/dimension/text handle and not a long-tap area select)
@@ -10932,6 +10970,73 @@ mod tests {
         finger_tap(&mut h, top, 6);
         h.frames(30);
         assert!(h.app.session.active_sketch.is_some(), "a double-tap on the top face sketches on it");
+    }
+
+    /// Shapr mode: a finger tap selects the face under it, a double-tap the whole body; a tap on
+    /// empty space clears the selection. No sketch starts.
+    #[test]
+    fn shapr_mode_finger_tap_selects_a_face_and_double_tap_the_body() {
+        let mut h = pencil_box();
+        h.app.preferences.shapr_mode = true;
+        let top = screen(&mut h, [5.0, 5.0, 10.0]);
+        finger_tap(&mut h, top, 1);
+        h.frames(30);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
+
+        let empty = h.app.viewport.rect.map(|r| r.left_top() + egui::vec2(r.width() * 0.85, r.height() * 0.8)).unwrap();
+        finger_tap(&mut h, empty, 2);
+        h.frames(30);
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+
+        finger_tap(&mut h, top, 3);
+        finger_tap(&mut h, top, 4);
+        h.frames(30);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Body { name }] if name == "Body1"), "{:?}", h.app.session.selection);
+        assert!(h.app.session.active_sketch.is_none(), "a double-tap selects, it does not sketch");
+    }
+
+    /// Shapr mode: a pen stroke on a flat face outside any sketch opens a sketch on that face,
+    /// without turning the view, and draws the stroke in it.
+    #[test]
+    fn shapr_mode_pen_stroke_on_a_face_starts_a_sketch_there() {
+        let mut h = pencil_box();
+        h.app.preferences.shapr_mode = true;
+        let start = screen(&mut h, [3.0, 3.0, 10.0]);
+        let end = screen(&mut h, [7.0, 7.0, 10.0]);
+        let cam = h.app.cam;
+        touch_pen_press(&mut h, start);
+        touch_pen_move(&mut h, end);
+        assert!(h.app.session.active_sketch.is_some(), "the stroke opened a sketch");
+        assert!(h.app.viewport.quick_pen_sketch);
+        let sid = crate::sketch_view::active_sketch(&h.app).expect("active sketch");
+        // A sketch on a face starts with the face's edges in it.
+        let before = h.app.session.world_state().unwrap().sketch(sid).expect("sketch").sketch.curves.len();
+        touch_pen_up(&mut h, end);
+        assert!(h.app.tool.is_none());
+        assert_eq!(h.app.cam, cam, "the view did not turn");
+        let st = h.app.session.world_state().unwrap();
+        let sk = st.sketch(sid).expect("sketch");
+        assert_eq!(sk.sketch.curves.len(), before + 1, "the stroke drew one line");
+        assert!((sk.plane.origin.z - 10.0).abs() < 1e-6, "on the top face: {:?}", sk.plane.origin);
+    }
+
+    /// Shapr mode: a pen stroke on empty space outside any sketch opens a sketch on an origin
+    /// plane and draws there.
+    #[test]
+    fn shapr_mode_pen_stroke_on_empty_space_starts_a_sketch_on_a_plane() {
+        let mut h = pencil_box();
+        h.app.preferences.shapr_mode = true;
+        h.app.ui.show_browser = false;
+        h.frames(3);
+        let view = h.app.viewport.rect.unwrap();
+        let start = view.left_top() + egui::vec2(view.width() * 0.8, view.height() * 0.75);
+        let end = start + egui::vec2(-40.0, -30.0);
+        touch_pen_press(&mut h, start);
+        touch_pen_move(&mut h, end);
+        touch_pen_up(&mut h, end);
+        let sid = crate::sketch_view::active_sketch(&h.app).expect("the stroke opened a sketch");
+        let st = h.app.session.world_state().unwrap();
+        assert_eq!(st.sketch(sid).expect("sketch").sketch.curves.len(), 1);
     }
 
     /// Pencil mode: a pen double-tap selects the whole body under it, and keeps what was

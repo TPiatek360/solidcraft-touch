@@ -118,6 +118,8 @@ pub(crate) struct Fingers {
     last_tap: Option<(Pos2, f64)>,
     /// A finger double-tap in the view, for the viewport to act on.
     pub(crate) double_tap: Option<Pos2>,
+    /// A finger single tap in the view (also the first tap of a double-tap), for the viewport.
+    pub(crate) tap: Option<Pos2>,
     /// Touches that are a pen's, not a finger's: they are left out of the frame.
     pens: Vec<egui::TouchId>,
     /// Whether the platform reports a pen tip currently on the screen.
@@ -248,7 +250,10 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
                 if tap {
                     match fingers.last_tap.take() {
                         Some((at, when)) if now - when <= DOUBLE_TAP_TIME && end.distance(at) <= DOUBLE_TAP_SLOP => fingers.double_tap = Some(end),
-                        _ => fingers.last_tap = Some((end, now)),
+                        _ => {
+                            fingers.last_tap = Some((end, now));
+                            fingers.tap = Some(end);
+                        }
                     }
                 } else {
                     // A drag, a hold or a gesture between two taps: they are not a double-tap.
@@ -442,6 +447,73 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
     }
     match crate::dialogs::start_sketch(app, &face) {
         Ok(()) => true,
+        Err(why) => {
+            app.set_status(why, true);
+            false
+        }
+    }
+}
+
+/// Whether a finger tap may select: nothing else under way that owns the view's clicks.
+fn finger_may_select(app: &SolveApp) -> bool {
+    app.preferences.shapr_mode && app.tool.is_none() && app.dialog.is_none() && app.viewport.context_menu.is_none()
+}
+
+/// The topmost selectable item under `p`, with the hit it came from.
+fn finger_pick(app: &mut SolveApp, proj: &Proj, p: Pos2) -> Option<(Hit, Sel)> {
+    let hits = crate::viewport::pick_cached(app, proj, p);
+    crate::viewport::candidate(app, &hits)
+}
+
+/// Shapr mode: a finger tap at `p` toggles the item under it in the selection (a face of a body,
+/// a sketch curve, ...); a tap on empty space clears the selection. Returns whether it acted.
+pub(crate) fn finger_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    if !finger_may_select(app) {
+        return false;
+    }
+    let sel = finger_pick(app, proj, p).map(|(_, sel)| sel);
+    let add = sel.is_some();
+    crate::viewport::select(app, sel, add, true);
+    true
+}
+
+/// Shapr mode: a finger double-tap at `p` selects the whole body (or sketch) of the item under
+/// it. The first tap toggled that item; it gives way to the whole. Returns whether it acted.
+pub(crate) fn finger_double_tap_select(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    if !finger_may_select(app) {
+        return false;
+    }
+    let Some((hit, part)) = finger_pick(app, proj, p) else { return false };
+    let Some(whole) = whole(app, &hit) else { return false };
+    let mut items: Vec<Sel> = app.session.selection.iter().filter(|s| **s != part && !whole.contains(s)).cloned().collect();
+    items.extend(whole);
+    app.run("select.set", json!({ "items": items })).is_ok()
+}
+
+/// Shapr mode: what a pen stroke that starts at `p` outside any sketch sketches on. A planar
+/// body face under the pen comes first; elsewhere the origin plane that faces the view most.
+pub(crate) fn auto_sketch_target(app: &SolveApp, proj: &Proj, p: Pos2) -> Sel {
+    let first = crate::viewport::pick(app, proj, p).into_iter().find(|h| !matches!(h, Hit::Plane { .. }));
+    if let Some(Hit::Face { body, index, point }) = first
+        && dialogs::planar_face(&app.session, &body, index).is_some()
+    {
+        return Sel::Face { body, index, point };
+    }
+    let (_, dir) = proj.ray(p);
+    let name = [("XY", dir.z), ("XZ", dir.y), ("YZ", dir.x)]
+        .into_iter()
+        .filter(|(_, d)| d.is_finite())
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map_or("XY", |(name, _)| name);
+    Sel::Plane { name: name.into() }
+}
+
+/// Shapr mode: open a sketch for a pen stroke starting at `p` outside any sketch, without
+/// turning the view. Returns whether a sketch is now open.
+pub(crate) fn auto_start_sketch(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let target = auto_sketch_target(app, proj, p);
+    match dialogs::start_sketch_in_place(app, &target) {
+        Ok(()) => app.session.active_sketch.is_some(),
         Err(why) => {
             app.set_status(why, true);
             false

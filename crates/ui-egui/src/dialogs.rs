@@ -5625,19 +5625,7 @@ fn hole_defaults(s: &Session) -> Kind {
 
 /// Start a sketch on a picked plane or planar face and turn the view to face it.
 pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
-    let mut params = match sel {
-        Sel::Plane { name } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(name)) }),
-        Sel::Face { .. } => json!({
-            "plane": crate::sketch_attachment_ui::face_plane(app, sel).ok_or("Selected face placement no longer exists")?,
-            "activate_part": app.preferences.sketch_face_activates_part,
-        }),
-        _ => return Err("Select an origin plane, construction plane or planar body face".into()),
-    };
-    if let Sel::Plane { name } = sel
-        && let Some(flip) = flip_toward_viewer(app, name)
-    {
-        params["flip"] = json!(flip);
-    }
+    let params = sketch_create_params(app, sel)?;
     let before = app.settled_cam();
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
     let turned = app.look_at_opened_sketch(before);
@@ -5658,6 +5646,33 @@ pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// Start a sketch on `sel` (as [`start_sketch`]) without turning the view to it: a pen stroke
+/// that opens the sketch keeps drawing where it started on screen.
+pub(crate) fn start_sketch_in_place(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
+    let params = sketch_create_params(app, sel)?;
+    app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
+    Ok(())
+}
+
+/// What `sketch.create` takes for a sketch on `sel`: an origin or construction plane, or a
+/// planar body face.
+fn sketch_create_params(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
+    let mut params = match sel {
+        Sel::Plane { name } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(name)) }),
+        Sel::Face { .. } => json!({
+            "plane": crate::sketch_attachment_ui::face_plane(app, sel).ok_or("Selected face placement no longer exists")?,
+            "activate_part": app.preferences.sketch_face_activates_part,
+        }),
+        _ => return Err("Select an origin plane, construction plane or planar body face".into()),
+    };
+    if let Sel::Plane { name } = sel
+        && let Some(flip) = flip_toward_viewer(app, name)
+    {
+        params["flip"] = json!(flip);
+    }
+    Ok(params)
 }
 
 /// A new sketch on origin or construction plane `name` faces the viewer: when the camera is
