@@ -564,9 +564,26 @@ pub(crate) fn show_body_gizmo(
     moving
 }
 
-/// The command the tool strip serves, if the open window is one of them.
+/// The command the tool strip serves (and a pen tap on empty space applies), if the open window
+/// is one of them.
 fn editing_command(d: &dialogs::Dialog) -> Option<&'static str> {
-    d.command().filter(|id| matches!(*id, "solid.extrude" | "solid.offset_face" | "solid.fillet" | "solid.chamfer" | "solid.move"))
+    d.command().filter(|id| {
+        matches!(
+            *id,
+            "solid.extrude"
+                | "solid.offset_face"
+                | "solid.fillet"
+                | "solid.chamfer"
+                | "solid.move"
+                | "solid.revolve"
+                | "solid.shell"
+                | "solid.align"
+                | "solid.replace_face"
+                | "solid.press_pull"
+                | "solid.draft"
+                | "solid.combine"
+        )
+    })
 }
 
 /// Whether the open window's preview is shown for its current values, without an error.
@@ -1036,6 +1053,17 @@ mod tests {
 
     fn pad(text: &str) -> Keypad {
         Keypad { command: "solid.extrude", label: "Distance", kind: ValueKind::Length, text: text.into(), replace: true }
+    }
+
+    #[test]
+    fn the_strip_and_empty_tap_serve_the_tools_the_column_starts() {
+        let h = crate::scenario::Harness::new();
+        for id in ["solid.extrude", "solid.revolve", "solid.shell", "solid.align", "solid.replace_face", "solid.combine", "solid.move"] {
+            let d = dialogs::Dialog::for_command(&h.app, id).unwrap_or_else(|| panic!("{id} opens"));
+            assert_eq!(editing_command(&d), Some(id));
+        }
+        let d = dialogs::Dialog::for_command(&h.app, "solid.thread");
+        assert!(d.is_none_or(|d| editing_command(&d).is_none()));
     }
 
     #[test]
