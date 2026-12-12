@@ -388,7 +388,7 @@ pub(crate) fn paint_selection_gizmo(app: &SolveApp, painter: &egui::Painter, pro
 pub(crate) fn selection_handle_at(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     selection_gizmo(app)
         .and_then(|g| selection_gizmo_screen(&g, proj))
-        .is_some_and(|(base, tip)| dist_to_segment(press, base, tip) <= 12.0 && press.distance(base) > 10.0)
+        .is_some_and(|(base, tip)| dist_to_segment(press, base, tip + (tip - base).normalized() * 8.0) <= 18.0 && press.distance(base) > 6.0)
 }
 
 /// Whether a press at `p` belongs to a touch modeling handle: the arrow, its label or the body
@@ -486,8 +486,12 @@ pub(crate) fn update_selection_pull(app: &mut SolveApp, at: Option<Pos2>, finish
         distance *= if pull.command == "solid.fillet" { 1.0 } else { -1.0 };
         distance = distance.max(0.0);
     }
+    // Round steps for the zoom, as the window's own arrows drag: the preview keeps up with a
+    // value that changes a step at a time, not every pixel.
+    let step = crate::canvas::snap_step(proj.cam.half_height());
+    let snapped = if step > 0.0 { (distance / step).round() * step } else { distance };
     if let Some((_, _, value)) = d.primary() {
-        *value = crate::canvas::format_len(&app.session.doc, distance);
+        *value = crate::canvas::format_len_drag(&app.session.doc, snapped, step, app.preferences.length_decimals);
     }
     if !pull.finished {
         crate::tool_modifiers::set_manipulator_dragging(true);
@@ -591,23 +595,26 @@ fn preview_ready(app: &SolveApp, d: &dialogs::Dialog) -> bool {
     d.preview_enabled && app.preview.active && app.preview.answer() == Some(Ok(()))
 }
 
-/// A pen tap on empty space while a tool strip command previews: apply it, as Shapr-style
-/// modeling does. Returns whether it applied.
-pub(crate) fn confirm_on_background(app: &mut SolveApp, ctx: &egui::Context) -> bool {
-    if !on(app)
-        || pulling(app)
-        || app.viewport.touch_modeling.keypad.is_some()
-        || app.applying.is_some()
-        || ctx.memory(|m| m.focused().is_some())
-    {
+/// A tap or click on empty space while a modeling command is open: apply it. Clicking away is
+/// the confirmation, as in Shapr-style modeling; the window's own value field keeping the
+/// keyboard does not stop it. Not while the window waits for a pick, while its preview has
+/// refused the values (the window then shows why), or while the keypad is open. Returns whether
+/// it applied.
+pub(crate) fn confirm_on_background(app: &mut SolveApp) -> bool {
+    if !on(app) || pulling(app) || app.viewport.touch_modeling.keypad.is_some() || app.applying.is_some() {
         return false;
     }
-    let Some(d) = app.dialog.as_ref().filter(|d| editing_command(d).is_some() && !d.awaiting_pick && d.error.is_none()) else { return false };
-    if !preview_ready(app, d) {
+    let Some(d) = app.dialog.as_ref().filter(|d| commits_on_click_away(d) && !d.awaiting_pick && d.error.is_none()) else { return false };
+    if matches!(app.preview.answer(), Some(Err(_))) || dialogs::apply_commands(app, d).is_err() {
         return false;
     }
     dialogs::confirm(app);
     true
+}
+
+/// Whether a click away applies the open window: any solid modeling command.
+fn commits_on_click_away(d: &dialogs::Dialog) -> bool {
+    editing_command(d).is_some() || d.command().is_some_and(|id| id.starts_with("solid."))
 }
 
 /// The tool strip's calculator pad: the value it edits and the expression typed.
@@ -845,19 +852,27 @@ pub(crate) fn default_plane(proj: &Proj, p: Pos2) -> Sel {
     Sel::Plane { name: name.into(), feature: None }
 }
 
-/// A finger double-tap at `p`: select the whole body (or sketch) of what is under it, in place of
-/// the item the first tap selected. Nothing while a tool or a window is open. Returns whether it
-/// selected.
+/// A finger double-tap at `p`: sketch on the flat face under it, or else on the origin plane
+/// facing the view most (a pen double-tap selects instead). Nothing while a tool or a window is
+/// open. Returns whether a sketch started.
 pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
-    if app.tool.is_some() || app.dialog.is_some() || app.viewport.context_menu.is_some() {
+    if app.tool.is_some() || app.dialog.is_some() || app.viewport.context_menu.is_some() || app.session.active_sketch.is_some() {
         return false;
     }
-    let hits = crate::viewport::pick(app, proj, p);
-    let Some((hit, part)) = crate::viewport::candidate(app, &hits) else { return false };
-    let Some(whole) = crate::pencil::whole(app, &hit) else { return false };
-    let mut items: Vec<Sel> = app.session.selection.iter().filter(|s| **s != part && !whole.contains(s)).cloned().collect();
-    items.extend(whole);
-    app.run("select.set", json!({ "items": items })).is_ok()
+    let face = crate::viewport::pick(app, proj, p).into_iter().find_map(|hit| match hit {
+        crate::viewport::Hit::Face { body, index, point } if dialogs::planar_face(&app.session, &body, index).is_some() => {
+            Some(Sel::Face { body, index, point })
+        }
+        _ => None,
+    });
+    let target = face.unwrap_or_else(|| default_plane(proj, p));
+    match dialogs::start_sketch(app, &target) {
+        Ok(()) => true,
+        Err(why) => {
+            app.set_status(why, true);
+            false
+        }
+    }
 }
 
 /// A selected sketch element's own measure: a line's length, a circle's or an arc's radius.

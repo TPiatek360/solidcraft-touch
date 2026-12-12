@@ -12428,12 +12428,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::tools::finish(app);
             } else if app.tool.is_some() {
                 crate::tools::on_click(app, &proj, p, mods.shift);
-            } else if pen_select
-                && crate::touch_modeling::on(app)
+            } else if crate::touch_modeling::on(app)
                 && hits.iter().all(|h| matches!(h, Hit::Plane { name, .. } if matches!(name.as_str(), "XY" | "XZ" | "YZ")))
-                && crate::touch_modeling::confirm_on_background(app, ui.ctx())
+                && crate::touch_modeling::confirm_on_background(app)
             {
-                // Pen and touch modeling: a pen tap on empty space applies the open command.
+                // Pen and touch modeling: a tap or click on empty space applies the open command.
             } else if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
                 let copy_free_3d_move = app.dialog.as_ref().is_some_and(|d| {
                     matches!(d.kind, crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, copy: false, .. }))
@@ -16420,9 +16419,10 @@ mod tests {
         }
     }
 
-    /// Pen and touch modeling: a finger tap selects the face under it, a double-tap the whole body.
+    /// Pen and touch modeling: a finger tap selects the face under it; a finger double-tap
+    /// sketches on a flat face, or on empty space on the origin plane facing the view.
     #[test]
-    fn touch_modeling_finger_tap_selects_a_face_and_double_tap_the_body() {
+    fn touch_modeling_finger_tap_selects_and_double_tap_sketches() {
         let mut h = pencil_box();
         h.app.preferences.pencil_mode = false;
         h.app.preferences.shapr_mode = true;
@@ -16430,12 +16430,60 @@ mod tests {
         finger_tap(&mut h, top, 1);
         h.frames(40);
         assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
-        h.app.run("select.set", json!({"items": []})).unwrap();
         finger_tap(&mut h, top, 2);
         finger_tap(&mut h, top, 3);
         h.frames(30);
-        assert!(matches!(h.app.session.selection.as_slice(), [Sel::Body { .. }]), "{:?}", h.app.session.selection);
-        assert!(h.app.session.active_sketch.is_none(), "a double-tap selects, it does not sketch");
+        let sid = h.app.session.active_sketch.expect("a double-tap on the top face sketches on it");
+        let plane = h.app.session.world_state().unwrap().sketch(sid).unwrap().plane;
+        assert!(plane.normal().z.abs() > 0.999 && (plane.origin.z - 10.0).abs() < 1e-6, "on the top face: {plane:?}");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(30);
+
+        let empty = h.app.viewport.rect.map(|r| r.left_top() + egui::vec2(r.width() * 0.9, r.height() * 0.85)).unwrap();
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        assert!(pick(&h.app, &proj, empty).is_empty());
+        finger_tap(&mut h, empty, 4);
+        finger_tap(&mut h, empty, 5);
+        h.frames(30);
+        assert!(h.app.session.active_sketch.is_some(), "a double-tap on empty space sketches on an origin plane");
+    }
+
+    /// Pen and touch modeling: dragging a selected edge's arrow outward starts Fillet with the
+    /// distance pulled, and a click on empty space applies it without asking.
+    #[test]
+    fn touch_modeling_edge_arrow_fillets_and_a_click_away_applies() {
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        h.app.preferences.shapr_mode = true;
+        let edge = crate::dialogs::edge_sel_on(&h.app.session, None, Vec3::new(5.0, 0.0, 10.0)).unwrap();
+        h.app.run("select.set", json!({"items": [edge]})).unwrap();
+        h.frames(2);
+        let g = crate::touch_modeling::selection_gizmo(&h.app).expect("an edge shows an arrow");
+        assert_eq!(g.kind, crate::touch_modeling::SelectionGizmoKind::EdgeBlend);
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let base = proj.to_screen(g.base).unwrap();
+        let tip = proj.to_screen(g.base + g.dir).unwrap();
+        let along = (tip - base).normalized();
+        let grab = base + along * 40.0;
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(grab), button(grab, true)]);
+        for step in 1..=6 {
+            h.frame_with(vec![egui::Event::PointerMoved(grab + along * (6.0 * step as f32))]);
+        }
+        let end = grab + along * 36.0;
+        h.frame_with(vec![button(end, false)]);
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("the drag opens Fillet");
+        assert_eq!(d.command(), Some("solid.fillet"));
+        assert!(!d.primary().unwrap().2.contains("e-"), "a round value: {}", d.primary().unwrap().2);
+        let features = h.app.session.doc.features.len();
+        let empty = h.app.viewport.rect.map(|r| r.left_top() + egui::vec2(r.width() * 0.9, r.height() * 0.85)).unwrap();
+        h.frames(30);
+        h.frame_with(vec![egui::Event::PointerMoved(empty), button(empty, true)]);
+        h.frame_with(vec![button(empty, false)]);
+        h.frames(30);
+        assert!(h.app.dialog.is_none(), "the click away applied Fillet");
+        assert_eq!(h.app.session.doc.features.len(), features + 1, "one fillet added");
     }
 
     /// Pen and touch modeling: dragging a selected face's arrow starts Offset Face with the
