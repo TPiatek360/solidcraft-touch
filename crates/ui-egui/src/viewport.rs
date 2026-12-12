@@ -12413,7 +12413,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
-            if crate::touch_modeling::on(app) && crate::touch_modeling::tap_selection_handle(app, &proj, p) {
+            if crate::touch_modeling::on(app)
+                && (crate::touch_modeling::tap_selection_handle(app, &proj, p) || crate::touch_modeling::tap_sketch_label(app, &proj, p))
+            {
                 // Pen and touch modeling: a tap on the selection's arrow or its label types the value.
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
@@ -13255,6 +13257,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::preview(app, tl, &painter, &proj);
     }
     crate::touch_modeling::paint_selection_gizmo(app, &painter, &proj);
+    crate::touch_modeling::paint_sketch_widgets(app, &painter, &proj);
     let started_move = app.dialog.is_none()
         && body_triad.as_ref().is_some_and(|triad| crate::touch_modeling::show_body_gizmo(app, ui, &painter, &proj, triad, body_drag_start));
     if skip_picking {
@@ -13271,6 +13274,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !card {
         crate::touch_modeling::show_contextual_actions(app, ui, rect);
         crate::touch_modeling::show_tool_controls(app, ui, rect);
+        crate::touch_modeling::show_sketch_widgets(app, ui, rect, &proj);
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
@@ -16514,6 +16518,43 @@ mod tests {
         h.frames(3);
         assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.offset_face"));
         assert!(crate::touch_modeling::keypad_text(&h.app).is_some(), "the keypad opens on the value");
+    }
+
+    /// Pen and touch modeling: a selected sketch line shows its length; tapping it opens the
+    /// keypad, and Apply dimensions the line to the value typed. A selected point gets chips.
+    #[test]
+    fn touch_modeling_sketch_line_length_label_types_a_dimension() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.shapr_mode = true;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[0,0],[40,0]],"infer":false})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.animate_fit_all();
+        h.settle();
+        h.app.run("select.set", json!({"items": [Sel::SketchCurve { id: line.clone(), sketch: None }]})).unwrap();
+        h.frames(2);
+        assert!(crate::touch_modeling::sketch_measure(&h.app).is_some(), "a selected line shows its length");
+        h.step(&json!({"click": {"handle": "touch_sketch_measure"}})).unwrap();
+        h.frames(2);
+        for key in ["2", "5"] {
+            h.step(&json!({"click": {"handle": format!("touch_key:{key}")}})).unwrap();
+        }
+        h.frames(1);
+        h.step(&json!({"click": {"handle": "touch_accept_value"}})).unwrap();
+        h.frames(2);
+        let sid = h.app.session.active_sketch.unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let ss = state.sketch(sid).unwrap();
+        let i = ss.sketch.curve_index(&line).unwrap();
+        let solidcraft_engine::sketch::CurveKind::Line { a, b } = ss.sketch.curves[i].kind.clone() else { panic!("a line") };
+        let length = ss.sketch.points[a].pos.dist(ss.sketch.points[b].pos);
+        assert!((length - 25.0).abs() < 1e-6, "the line is dimensioned to 25: {length}");
+
+        let point = format!("{line}.start");
+        h.app.run("select.set", json!({"items": [Sel::SketchPoint { id: point }]})).unwrap();
+        h.frames(2);
+        assert!(h.at(&json!({"handle": "touch_point_chip:ui.fix"})).is_ok(), "a selected point shows Fix beside it");
     }
 
     #[test]

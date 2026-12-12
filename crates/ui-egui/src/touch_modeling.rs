@@ -50,6 +50,8 @@ pub(crate) struct State {
     /// A tap on the idle arrow or its label started this command: open the keypad on its value
     /// once its window is up.
     keypad_for: Option<&'static str>,
+    /// The keypad for a selected sketch element's measure: it adds a dimension with the value.
+    sketch_pad: Option<(Keypad, String, &'static str)>,
 }
 
 /// The commands offered for the selection, best first: a match for the whole selection before
@@ -392,7 +394,10 @@ pub(crate) fn selection_handle_at(app: &SolveApp, proj: &Proj, press: Pos2) -> b
 /// Whether a press at `p` belongs to a touch modeling handle: the arrow, its label or the body
 /// triad.
 pub(crate) fn handle_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    selection_handle_at(app, proj, p) || label_at(app, proj, p) || body_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+    selection_handle_at(app, proj, p)
+        || label_at(app, proj, p)
+        || sketch_label_at(app, proj, p)
+        || body_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
 }
 
 /// A tap at `p` on the idle arrow or its label: start the arrow's command (Fillet for edges) and
@@ -656,6 +661,48 @@ fn keypad_result(app: &SolveApp, pad: &Keypad) -> Result<String, String> {
     })
 }
 
+/// The keypad's keys, its expression and its result, with Backspace, Cancel and Apply
+/// (`labels`). Returns `Some(Some(text))` for Apply, `Some(None)` for Cancel.
+fn keypad_ui(ui: &mut egui::Ui, pad: &mut Keypad, result: Option<&Result<String, String>>, labels: (&str, &str, &str)) -> Option<Option<String>> {
+    let (apply_label, cancel_label, backspace_label) = labels;
+    ui.horizontal(|ui| {
+        ui_kit::text(ui, solidcraft_ui_text::tr_label(pad.label), ui_kit::Text::Inline);
+        ui_kit::text(ui, pad.text.as_str(), ui_kit::Text::Inline);
+    });
+    let shown = match result {
+        Some(Ok(shown)) => format!("= {shown}"),
+        Some(Err(why)) => why.clone(),
+        None => String::new(),
+    };
+    ui_kit::text(ui, &shown, ui_kit::Text::Inline);
+    let units = keypad_units(pad.kind);
+    for row in KEYPAD_ROWS.iter().copied().chain((!units.is_empty()).then_some(units)) {
+        ui.horizontal(|ui| {
+            for key in row {
+                let response = touch_button(ui, *key, ui_kit::Button::Normal);
+                crate::scenario::publish_handle(&format!("touch_key:{key}"), response.rect.center());
+                if response.clicked() {
+                    edit_keypad(pad, key);
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        if touch_button(ui, backspace_label, ui_kit::Button::Normal).clicked() {
+            pad.text.pop();
+            pad.replace = false;
+        }
+        if touch_button(ui, cancel_label, ui_kit::Button::Normal).clicked() {
+            return Some(None);
+        }
+        let valid = matches!(result, Some(Ok(_)));
+        let response = touch_button(ui, apply_label, if valid { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) });
+        crate::scenario::publish_handle("touch_accept_value", response.rect.center());
+        (valid && response.clicked()).then(|| Some(pad.text.clone()))
+    })
+    .inner
+}
+
 /// The strip for an open Extrude, Offset Face, Fillet, Chamfer or Move: its value (a tap opens
 /// the keypad), Extrude's operation, Move's Copy and Pivot, Apply and Cancel.
 pub(crate) fn show_tool_controls(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect) {
@@ -700,45 +747,14 @@ pub(crate) fn show_tool_controls(app: &mut SolveApp, ui: &egui::Ui, view: egui::
     let pad_result = keypad.as_ref().map(|pad| keypad_result(app, pad));
     touch_sheet(ui, view, "touch_tool_controls", |ui| {
         if let Some(pad) = keypad.as_mut() {
-            ui.horizontal(|ui| {
-                ui_kit::text(ui, solidcraft_ui_text::tr_label(pad.label), ui_kit::Text::Inline);
-                ui_kit::text(ui, pad.text.as_str(), ui_kit::Text::Inline);
-            });
-            let result = match &pad_result {
-                Some(Ok(shown)) => format!("= {shown}"),
-                Some(Err(why)) => why.clone(),
-                None => String::new(),
-            };
-            ui_kit::text(ui, &result, ui_kit::Text::Inline);
-            let units = keypad_units(pad.kind);
-            for row in KEYPAD_ROWS.iter().copied().chain((!units.is_empty()).then_some(units)) {
-                ui.horizontal(|ui| {
-                    for key in row {
-                        let response = touch_button(ui, *key, ui_kit::Button::Normal);
-                        crate::scenario::publish_handle(&format!("touch_key:{key}"), response.rect.center());
-                        if response.clicked() {
-                            edit_keypad(pad, key);
-                        }
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                if touch_button(ui, backspace_label.as_str(), ui_kit::Button::Normal).clicked() {
-                    pad.text.pop();
-                    pad.replace = false;
-                }
-                if touch_button(ui, cancel_label.as_str(), ui_kit::Button::Normal).clicked() {
+            match keypad_ui(ui, pad, pad_result.as_ref(), (apply_label, cancel_label, backspace_label)) {
+                Some(Some(text)) => {
+                    write_value = Some(text);
                     close_keypad = true;
-                } else {
-                    let valid = matches!(pad_result, Some(Ok(_)));
-                    let response = touch_button(ui, apply_label.as_str(), if valid { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) });
-                    crate::scenario::publish_handle("touch_accept_value", response.rect.center());
-                    if valid && response.clicked() {
-                        write_value = Some(pad.text.clone());
-                        close_keypad = true;
-                    }
                 }
-            });
+                Some(None) => close_keypad = true,
+                None => {}
+            }
             return;
         }
         ui.horizontal(|ui| {
@@ -825,6 +841,193 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
     let mut items: Vec<Sel> = app.session.selection.iter().filter(|s| **s != part && !whole.contains(s)).cloned().collect();
     items.extend(whole);
     app.run("select.set", json!({ "items": items })).is_ok()
+}
+
+/// A selected sketch element's own measure: a line's length, a circle's or an arc's radius.
+pub(crate) struct SketchMeasure {
+    entity: String,
+    ty: &'static str,
+    label: &'static str,
+    from: Vec3,
+    to: Vec3,
+    value: f64,
+}
+
+/// The measure of the one sketch line, circle or arc selected in the open sketch.
+pub(crate) fn sketch_measure(app: &SolveApp) -> Option<SketchMeasure> {
+    if !on(app) || app.tool.is_some() || app.dialog.is_some() || app.viewport.context_menu.is_some() {
+        return None;
+    }
+    let sketch = app.session.active_sketch?;
+    let [Sel::SketchCurve { id, .. }] = app.session.selection.as_slice() else { return None };
+    let state = crate::open_meshing::shown_world(app);
+    let ss = state.sketch(sketch)?;
+    let curve = ss.sketch.curves.get(ss.sketch.curve_index(id)?)?;
+    let at = |i: usize| ss.sketch.points.get(i).map(|p| ss.plane.to_world(p.pos));
+    let entity = id.clone();
+    match &curve.kind {
+        solidcraft_engine::sketch::CurveKind::Line { a, b } => {
+            let (from, to) = (at(*a)?, at(*b)?);
+            Some(SketchMeasure { entity, ty: "length", label: "Length", from, to, value: from.dist(to) })
+        }
+        solidcraft_engine::sketch::CurveKind::Circle { c, r } => {
+            let from = at(*c)?;
+            Some(SketchMeasure { entity, ty: "radius", label: "Radius", from, to: from + ss.plane.x * *r, value: *r })
+        }
+        solidcraft_engine::sketch::CurveKind::Arc { c, a, .. } => {
+            let (from, to) = (at(*c)?, at(*a)?);
+            Some(SketchMeasure { entity, ty: "radius", label: "Radius", from, to, value: from.dist(to) })
+        }
+        _ => None,
+    }
+}
+
+/// Where a measure is drawn: its two ends, the dimension line's two ends and the label.
+fn measure_screen(m: &SketchMeasure, proj: &Proj) -> Option<(Pos2, Pos2, Pos2, Pos2, egui::Rect)> {
+    let t = solidcraft_theme::Tokens::get();
+    let (a, b) = (proj.to_screen(m.from)?, proj.to_screen(m.to)?);
+    let along = if a.distance(b) > 0.5 { (b - a).normalized() } else { egui::vec2(1.0, 0.0) };
+    let size = egui::vec2(t.space_24 * 3.5, t.space_24 + t.space_8);
+    if m.ty == "length" {
+        // Lines: on extension lines to the side, the label at their middle.
+        let n = egui::vec2(-along.y, along.x) * (t.space_24 + t.space_8);
+        let (a2, b2) = (a + n, b + n);
+        Some((a, b, a2, b2, egui::Rect::from_center_size(a2 + (b2 - a2) * 0.5, size)))
+    } else {
+        // Circles and arcs: from the centre out to the edge, the label past it.
+        Some((a, b, a, b, egui::Rect::from_center_size(b + along * (size.x * 0.5 + t.space_8), size)))
+    }
+}
+
+fn sketch_label_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    sketch_measure(app).and_then(|m| measure_screen(&m, proj)).is_some_and(|(.., rect)| rect.contains(p))
+}
+
+/// A line through `at` along `dir` (screen), across the view.
+fn guide(painter: &egui::Painter, at: Pos2, dir: egui::Vec2, color: egui::Color32) {
+    if dir.length_sq() < 1e-6 {
+        return;
+    }
+    let reach = painter.clip_rect().size().length();
+    let d = dir.normalized() * reach;
+    painter.line_segment([at - d, at + d], egui::Stroke::new(1.0, color));
+}
+
+/// Paint what a selected sketch element shows in the open sketch: a line its length on
+/// extension lines and a guide through it, a circle or arc its radius, a point horizontal and
+/// vertical guides.
+pub(crate) fn paint_sketch_widgets(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let t = solidcraft_theme::Tokens::get();
+    let faint = t.sketch_accent.gamma_multiply(0.45);
+    if let Some(m) = sketch_measure(app)
+        && let Some((a, b, a2, b2, rect)) = measure_screen(&m, proj)
+    {
+        let stroke = egui::Stroke::new(1.0, t.sketch_accent);
+        if m.ty == "length" {
+            guide(painter, a, b - a, faint);
+            painter.line_segment([a, a2], stroke);
+            painter.line_segment([b, b2], stroke);
+        }
+        painter.line_segment([a2, b2], stroke);
+        painter.rect_filled(rect, t.space_4, t.panel);
+        painter.rect_stroke(rect, t.space_4, stroke, egui::StrokeKind::Inside);
+        let text = crate::canvas::format_len(&app.session.doc, m.value);
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(t.font_body), t.text);
+        crate::scenario::publish_handle("touch_sketch_measure", rect.center());
+    }
+    if let Some((at, plane)) = selected_sketch_point(app)
+        && let Some(p) = proj.to_screen(at)
+    {
+        for axis in [plane.x, plane.y] {
+            if let Some(q) = proj.to_screen(at + axis) {
+                guide(painter, p, q - p, faint);
+            }
+        }
+    }
+}
+
+/// The one sketch point selected in the open sketch, and its sketch's plane.
+fn selected_sketch_point(app: &SolveApp) -> Option<(Vec3, cad_values::Plane)> {
+    if !on(app) || app.tool.is_some() || app.dialog.is_some() {
+        return None;
+    }
+    let sketch = app.session.active_sketch?;
+    let [Sel::SketchPoint { id }] = app.session.selection.as_slice() else { return None };
+    let state = crate::open_meshing::shown_world(app);
+    let ss = state.sketch(sketch)?;
+    let point = ss.sketch.points.get(ss.sketch.resolve_point(id)?)?;
+    Some((ss.plane.to_world(point.pos), ss.plane))
+}
+
+/// A tap on a selected sketch element's measure: open the keypad to give it a dimension.
+pub(crate) fn tap_sketch_label(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(m) = sketch_measure(app).filter(|m| measure_screen(m, proj).is_some_and(|(.., rect)| rect.contains(p))) else { return false };
+    let pad = Keypad {
+        command: "sketch.dimension",
+        label: m.label,
+        kind: ValueKind::Length,
+        text: crate::canvas::format_len(&app.session.doc, m.value),
+        replace: true,
+    };
+    app.viewport.touch_modeling.sketch_pad = Some((pad, m.entity, m.ty));
+    true
+}
+
+/// The selected point's chips beside it (Detach, Fix), and the sketch keypad while it is open.
+pub(crate) fn show_sketch_widgets(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, proj: &Proj) {
+    if !on(app) {
+        app.viewport.touch_modeling.sketch_pad = None;
+        return;
+    }
+    if let Some((mut pad, entity, ty)) = app.viewport.touch_modeling.sketch_pad.take() {
+        if app.session.active_sketch.is_none() || app.tool.is_some() || app.dialog.is_some() {
+            return;
+        }
+        let labels = (tr!(app, "ui.apply").to_owned(), tr!(app, "ui.cancel").to_owned(), tr!(app, "prefs.touch_backspace").to_owned());
+        let result = keypad_result(app, &pad);
+        let mut outcome = None;
+        touch_sheet(ui, view, "touch_sketch_keypad", |ui| {
+            outcome = keypad_ui(ui, &mut pad, Some(&result), (&labels.0, &labels.1, &labels.2));
+        });
+        match outcome {
+            Some(Some(text)) => {
+                if let Err(why) = app.run("sketch.dimension", json!({ "entities": [entity], "type": ty, "value": text })) {
+                    app.set_status(why, true);
+                }
+            }
+            Some(None) => {}
+            None => app.viewport.touch_modeling.sketch_pad = Some((pad, entity, ty)),
+        }
+        return;
+    }
+    let Some((at, _)) = selected_sketch_point(app) else { return };
+    let Some(p) = proj.to_screen(at).filter(|p| view.contains(*p)) else { return };
+    let items: Vec<_> =
+        crate::context_menu::sketch_constraint_items(app).into_iter().filter(|item| matches!(item.id.as_str(), "sketch.detach_point" | "ui.fix")).collect();
+    if items.is_empty() {
+        return;
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let mut choice = None;
+    Container::new(ui.ctx(), Surface::Popup)
+        .area(egui::Id::unique("touch_point_chips"))
+        .fixed_pos(p + egui::vec2(t.space_16, t.space_16))
+        .order(egui::Order::Foreground)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                for item in &items {
+                    let response = touch_button(ui, solidcraft_ui_text::tr_label(&item.label), ui_kit::Button::Small);
+                    crate::scenario::publish_handle(&format!("touch_point_chip:{}", item.id), response.rect.center());
+                    if response.clicked() {
+                        choice = Some(item.clone());
+                    }
+                }
+            });
+        });
+    if let Some(item) = choice {
+        crate::context_menu::run_item(app, &item, p);
+    }
 }
 
 #[cfg(test)]
