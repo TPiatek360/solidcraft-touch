@@ -2,10 +2,11 @@
 //! direct handles for a pen, with fingers left to move the view.
 //!
 //! With the preference on:
-//! - a bar of the commands that fit the selection sits at the top of the view
-//!   ([`show_contextual_actions`]): a flat face offers Offset Face, Sketch and Extrude, edges
-//!   Fillet and Chamfer, a body Move, two faces Align, and so on; More holds the rest, with the
-//!   sketch's constraints while a sketch is open;
+//! - a column of every command that fits the selection runs down the left of the view
+//!   ([`show_contextual_actions`]): a flat face offers Offset Face, Sketch, Extrude, Shell and
+//!   more, edges Fillet and Chamfer, a body Move, Mirror, Scale and Split, two or more bodies
+//!   Combine, two faces Align, with Delete and Measure last; in a sketch, the selection's
+//!   constraints;
 //! - one selected face, profile or set of edges shows an arrow ([`selection_gizmo`]); dragging it
 //!   starts Offset Face, Extrude or Fillet (Chamfer when pulled the other way) with the value
 //!   following the pen, previewed live ([`start_selection_pull`], [`update_selection_pull`]);
@@ -29,6 +30,7 @@ use crate::SolveApp;
 use crate::dialogs::{self, Kind};
 use crate::ui_kit::{self, Container, Surface};
 use crate::viewport::Proj;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -45,29 +47,48 @@ pub(crate) struct State {
     pub(crate) pull: Option<SelectionPull>,
     /// The tool strip's keypad, while it is open.
     keypad: Option<Keypad>,
+    /// A tap on the idle arrow or its label started this command: open the keypad on its value
+    /// once its window is up.
+    keypad_for: Option<&'static str>,
 }
 
 /// The commands offered for the selection, best first: a match for the whole selection before
-/// commands that take fewer or other operands. Each is `(id, label)`, enabled for it now.
+/// commands that take fewer or other operands, Delete and Measure last. Each is `(id, label)`,
+/// enabled for it now.
 pub(crate) fn contextual_actions(app: &SolveApp) -> Vec<(&'static str, &'static str)> {
     let sel = &app.session.selection;
     let planar = |s: &Sel| matches!(s, Sel::Face { body, index, .. } if dialogs::planar_face(&app.session, body, *index).is_some());
     let all = |pred: &dyn Fn(&Sel) -> bool| !sel.is_empty() && sel.iter().all(pred);
+    let blend = |s: &Sel| matches!(s, Sel::Face { body, index, .. } if dialogs::blend_feature(&app.session, body, *index).is_some());
     let ids: &[&str] = match sel.as_slice() {
         [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] if a != b && all(&planar) => &["solid.align", "solid.replace_face", "inspect.measure"],
         [a, b] if profile_and_axis(app, a, b) || profile_and_axis(app, b, a) => &["solid.revolve", "inspect.measure"],
-        [f @ Sel::Face { body, index, .. }] if planar(f) => {
-            if dialogs::blend_feature(&app.session, body, *index).is_some() {
-                &["solid.press_pull", "solid.offset_face", "sketch.create", "solid.extrude", "inspect.measure"]
-            } else {
-                &["solid.offset_face", "sketch.create", "solid.extrude", "solid.shell", "inspect.measure"]
-            }
+        [f] if planar(f) && blend(f) => &[
+            "solid.offset_face",
+            "solid.press_pull",
+            "sketch.create",
+            "solid.extrude",
+            "solid.draft",
+            "solid.split_face",
+            "selection.delete",
+            "inspect.measure",
+        ],
+        [f] if planar(f) => &[
+            "solid.offset_face",
+            "sketch.create",
+            "solid.extrude",
+            "solid.shell",
+            "solid.draft",
+            "solid.split_face",
+            "solid.transform_face",
+            "selection.delete",
+            "inspect.measure",
+        ],
+        [f] if blend(f) => &["solid.offset_face", "solid.press_pull", "solid.split_face", "selection.delete", "inspect.measure"],
+        _ if all(&|s| matches!(s, Sel::Face { .. })) && one_body(sel) => {
+            &["solid.offset_face", "solid.shell", "solid.draft", "solid.split_face", "selection.delete", "inspect.measure"]
         }
-        [Sel::Face { body, index, .. }] if dialogs::blend_feature(&app.session, body, *index).is_some() => {
-            &["solid.press_pull", "solid.offset_face", "inspect.measure"]
-        }
-        _ if all(&|s| matches!(s, Sel::Face { .. })) && one_body(sel) => &["solid.offset_face", "solid.shell", "inspect.measure"],
-        _ if all(&|s| matches!(s, Sel::Edge { .. })) && one_body(sel) => &["solid.fillet", "solid.chamfer", "inspect.measure"],
+        _ if all(&|s| matches!(s, Sel::Edge { .. })) => &["solid.fillet", "solid.chamfer", "inspect.measure"],
         _ if all(&|s| matches!(s, Sel::Profile { .. }))
             && sel
                 .iter()
@@ -75,12 +96,29 @@ pub(crate) fn contextual_actions(app: &SolveApp) -> Vec<(&'static str, &'static 
         {
             &["solid.extrude", "inspect.measure"]
         }
-        _ if all(&|s| matches!(s, Sel::Body { .. })) => &["solid.move", "inspect.measure"],
+        [Sel::Body { .. }] => &[
+            "solid.move",
+            "solid.mirror",
+            "solid.scale",
+            "solid.split_body",
+            "solid.align",
+            "solid.shell",
+            "selection.delete",
+            "inspect.measure",
+        ],
+        _ if all(&|s| matches!(s, Sel::Body { .. })) => {
+            &["solid.combine", "solid.move", "solid.mirror", "solid.scale", "solid.align", "selection.delete", "inspect.measure"]
+        }
         [Sel::Vertex { .. }] | [Sel::Vertex { .. }, Sel::Vertex { .. }] => &["inspect.measure"],
-        [Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }] if app.session.active_sketch.is_none() => &["sketch.edit", "inspect.measure"],
+        [Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }] if app.session.active_sketch.is_none() => {
+            &["sketch.edit", "selection.delete", "inspect.measure"]
+        }
         _ => &[],
     };
-    ids.iter().filter_map(|id| solidcraft_engine::find_command(id).filter(|c| c.info(&app.session).enabled).map(|c| (c.id, c.label))).collect()
+    ids.iter()
+        .filter_map(|id| solidcraft_engine::find_command(id).filter(|c| c.info(&app.session).enabled).map(|c| (c.id, c.label)))
+        .filter(|(id, _)| *id != "selection.delete" || !crate::delete::nothing_to_delete(app))
+        .collect()
 }
 
 fn profile_and_axis(app: &SolveApp, profile: &Sel, axis: &Sel) -> bool {
@@ -102,6 +140,11 @@ fn one_body(items: &[Sel]) -> bool {
 
 /// Start `id` from the bar: Align and Replace Face take the two faces in their own inputs.
 fn start_context_command(app: &mut SolveApp, id: &str) {
+    if id == "selection.delete" {
+        crate::delete::delete_selection(app);
+        return;
+    }
+    let bodies: Vec<Sel> = app.session.selection.iter().filter(|s| matches!(s, Sel::Body { .. })).cloned().collect();
     let pair = match (id, app.session.selection.as_slice()) {
         ("solid.align" | "solid.replace_face", [a @ Sel::Face { body, .. }, b @ Sel::Face { .. }]) => {
             Some((Sel::Body { name: body.clone() }, a.clone(), b.clone()))
@@ -122,6 +165,14 @@ fn start_context_command(app: &mut SolveApp, id: &str) {
             }
             _ => {}
         }
+    }
+    // Combine: the first body picked is the target, the others the tools.
+    if id == "solid.combine"
+        && let Some(d) = app.dialog.as_mut()
+        && let ([target, tools, ..], [first, rest @ ..]) = (d.inputs.as_mut_slice(), bodies.as_slice())
+    {
+        target.items = vec![first.clone()];
+        tools.items = rest.to_vec();
     }
 }
 
@@ -151,8 +202,8 @@ fn touch_sheet(ui: &egui::Ui, view: egui::Rect, id: &str, body: impl FnOnce(&mut
         });
 }
 
-/// The bar of commands for the selection, at the top of the view. The first two show; More
-/// holds the remaining commands and, in a sketch, the selection's constraints.
+/// The column of commands for the selection, down the left of the view: every one that fits,
+/// best first, scrolling when they don't all fit; in a sketch, the selection's constraints.
 pub(crate) fn show_contextual_actions(app: &mut SolveApp, ui: &mut egui::Ui, view: egui::Rect) {
     if !on(app)
         || app.tool.is_some()
@@ -177,60 +228,36 @@ pub(crate) fn show_contextual_actions(app: &mut SolveApp, ui: &mut egui::Ui, vie
     if actions.is_empty() && sketch_items.is_empty() {
         return;
     }
-    let more_id = egui::Id::unique("touch_actions_more");
-    let selection = app.session.selection.clone();
-    let expanded = ui.data(|d| d.get_temp::<Vec<Sel>>(more_id)).as_ref() == Some(&selection);
-    let visible = if view.width() < 370.0 { 1 } else { 2 };
-    let more_label = tr!(app, "ui.app_bar_more").to_owned();
+    let t = solidcraft_theme::Tokens::get();
     let mut choice = None;
     let mut sketch_choice = None;
-    let mut toggle_more = false;
-    touch_sheet(ui, view, "touch_actions", |ui| {
-        let command = |ui: &mut egui::Ui, id: &str, label: &str| {
-            let response = touch_button(ui, solidcraft_ui_text::tr_command(id, label), ui_kit::Button::Normal);
-            crate::scenario::publish_handle(&format!("touch_action:{id}"), response.rect.center());
-            response.clicked()
-        };
-        ui.horizontal(|ui| {
-            for &(id, label) in actions.iter().take(visible) {
-                if command(ui, id, label) {
-                    choice = Some(id);
-                }
-            }
-            for item in sketch_items.iter().take(visible.saturating_sub(actions.len())) {
-                if touch_button(ui, solidcraft_ui_text::tr_label(&item.label), ui_kit::Button::Normal).clicked() {
-                    sketch_choice = Some(item.clone());
-                }
-            }
-            if actions.len() + sketch_items.len() > visible {
-                toggle_more = touch_button(ui, more_label.as_str(), ui_kit::Button::Normal).clicked();
-            }
-        });
-        if expanded {
-            egui::ScrollArea::vertical().max_height(view.height() * 0.55).show(ui, |ui| {
-                for &(id, label) in actions.iter().skip(visible) {
-                    if command(ui, id, label) {
-                        choice = Some(id);
-                    }
-                }
-                for item in sketch_items.iter().skip(visible.saturating_sub(actions.len())) {
-                    if touch_button(ui, solidcraft_ui_text::tr_label(&item.label), ui_kit::Button::Normal).clicked() {
-                        sketch_choice = Some(item.clone());
-                    }
-                }
+    Container::new(ui.ctx(), Surface::Popup)
+        .area(egui::Id::unique("touch_actions"))
+        .fixed_pos(egui::pos2(view.left() + t.space_8, view.top() + t.space_8))
+        .pivot(egui::Align2::LEFT_TOP)
+        .order(egui::Order::Foreground)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            let frame = Container::popup_frame(ui.style());
+            Container::show_backing(ui, frame, |ui| {
+                egui::ScrollArea::vertical().max_height((view.height() - t.space_16 * 2.0).max(t.space_24 * 3.0)).show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        for &(id, label) in &actions {
+                            let response = touch_button(ui, solidcraft_ui_text::tr_command(id, label), ui_kit::Button::Normal);
+                            crate::scenario::publish_handle(&format!("touch_action:{id}"), response.rect.center());
+                            if response.clicked() {
+                                choice = Some(id);
+                            }
+                        }
+                        for item in &sketch_items {
+                            if touch_button(ui, solidcraft_ui_text::tr_label(&item.label), ui_kit::Button::Normal).clicked() {
+                                sketch_choice = Some(item.clone());
+                            }
+                        }
+                    });
+                });
             });
-        }
-    });
-    if toggle_more {
-        if expanded {
-            ui.data_mut(|d| d.remove::<Vec<Sel>>(more_id));
-        } else {
-            ui.data_mut(|d| d.insert_temp(more_id, selection));
-        }
-    }
-    if choice.is_some() || sketch_choice.is_some() {
-        ui.data_mut(|d| d.remove::<Vec<Sel>>(more_id));
-    }
+        });
     if let Some(id) = choice {
         start_context_command(app, id);
     } else if let Some(item) = sketch_choice {
@@ -270,16 +297,26 @@ pub(crate) fn selection_gizmo(app: &SolveApp) -> Option<SelectionGizmo> {
         return None;
     }
     let st = crate::open_meshing::session_world(&app.session);
-    match app.session.selection.as_slice() {
-        [Sel::Face { body, index, point }] => {
+    let sel = app.session.selection.as_slice();
+    match sel {
+        // One face, or several on one body (Offset Face takes them all): the first face's arrow.
+        [Sel::Face { body, index, point }, rest @ ..] if rest.iter().all(|s| matches!(s, Sel::Face { body: other, .. } if other == body)) => {
             let dir = dialogs::face_handle_normal(&app.session, body, *index, *point)?;
             Some(SelectionGizmo { base: *point, dir, kind: SelectionGizmoKind::FacePull })
         }
-        [Sel::Profile { sketch, index }] => {
+        // One profile, or several of one sketch (Extrude takes them all): at their middle.
+        [Sel::Profile { sketch, .. }, rest @ ..] if rest.iter().all(|s| matches!(s, Sel::Profile { sketch: other, .. } if other == sketch)) => {
             let ss = st.sketch(*sketch)?;
             let plane = crate::canvas::profile_plane(app, *sketch)?;
-            let profile = ss.profiles.get(*index)?;
-            let base = plane.to_world(profile.region.interior_point());
+            let points: Vec<Vec3> = sel
+                .iter()
+                .filter_map(|s| match s {
+                    Sel::Profile { index, .. } => ss.profiles.get(*index).map(|p| plane.to_world(p.region.interior_point())),
+                    _ => None,
+                })
+                .collect();
+            let first = *points.first()?;
+            let base = points.iter().skip(1).fold(first, |sum, p| sum + *p) * (1.0 / points.len() as f64);
             Some(SelectionGizmo { base, dir: plane.normal(), kind: SelectionGizmoKind::ProfileExtrude })
         }
         [Sel::Edge { body, index, point }, rest @ ..] if rest.iter().all(|sel| matches!(sel, Sel::Edge { body: other, .. } if other == body)) => {
@@ -311,11 +348,30 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
-/// Paint the selection arrow.
+/// Where the arrow's value label sits: past its tip, the size of a fingertip.
+fn label_rect(base: Pos2, tip: Pos2) -> egui::Rect {
+    let t = solidcraft_theme::Tokens::get();
+    let dir = (tip - base).normalized();
+    let size = egui::vec2(t.space_24 * 3.0, t.space_24 + t.space_8);
+    egui::Rect::from_center_size(tip + dir * (size.y * 0.5 + t.space_12) + egui::vec2(size.x * 0.5 * dir.x.signum(), 0.0), size)
+}
+
+/// Whether `p` is on the arrow's value label.
+fn label_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    selection_gizmo(app).and_then(|g| selection_gizmo_screen(&g, proj)).is_some_and(|(base, tip)| label_rect(base, tip).contains(p))
+}
+
+/// Paint the selection arrow, with its value label (0 until a drag or a typed value).
 pub(crate) fn paint_selection_gizmo(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let Some(g) = selection_gizmo(app) else { return };
     let Some((a, tip)) = selection_gizmo_screen(&g, proj) else { return };
-    let col = solidcraft_theme::Tokens::get().sketch_accent;
+    let t = solidcraft_theme::Tokens::get();
+    let col = t.sketch_accent;
+    let label = label_rect(a, tip);
+    painter.rect_filled(label, t.space_4, t.panel);
+    painter.rect_stroke(label, t.space_4, egui::Stroke::new(1.0, col), egui::StrokeKind::Inside);
+    painter.text(label.center(), egui::Align2::CENTER_CENTER, crate::canvas::format_len(&app.session.doc, 0.0), egui::FontId::proportional(t.font_body), t.text);
+    crate::scenario::publish_handle("touch_selection_label", label.center());
     let dir = (tip - a).normalized();
     let perp = egui::vec2(-dir.y, dir.x);
     painter.line_segment([a, tip], egui::Stroke::new(2.5, col));
@@ -333,9 +389,27 @@ pub(crate) fn selection_handle_at(app: &SolveApp, proj: &Proj, press: Pos2) -> b
         .is_some_and(|(base, tip)| dist_to_segment(press, base, tip) <= 12.0 && press.distance(base) > 10.0)
 }
 
-/// Whether a press at `p` belongs to a touch modeling handle: the arrow or the body triad.
+/// Whether a press at `p` belongs to a touch modeling handle: the arrow, its label or the body
+/// triad.
 pub(crate) fn handle_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    selection_handle_at(app, proj, p) || body_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+    selection_handle_at(app, proj, p) || label_at(app, proj, p) || body_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+}
+
+/// A tap at `p` on the idle arrow or its label: start the arrow's command (Fillet for edges) and
+/// open the keypad on its value, to type it instead of dragging. Returns whether it took the tap.
+pub(crate) fn tap_selection_handle(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    if !(selection_handle_at(app, proj, p) || label_at(app, proj, p)) {
+        return false;
+    }
+    let Some(g) = selection_gizmo(app) else { return false };
+    let command = match g.kind {
+        SelectionGizmoKind::FacePull => "solid.offset_face",
+        SelectionGizmoKind::ProfileExtrude => "solid.extrude",
+        SelectionGizmoKind::EdgeBlend => "solid.fillet",
+    };
+    app.start(command);
+    app.viewport.touch_modeling.keypad_for = Some(command);
+    true
 }
 
 /// A drag on a selection arrow: the command it started follows the pen along the arrow's axis,
@@ -414,6 +488,12 @@ pub(crate) fn update_selection_pull(app: &mut SolveApp, at: Option<Pos2>, finish
         crate::tool_modifiers::set_manipulator_dragging(true);
         app.viewport.touch_modeling.pull = Some(pull);
     }
+}
+
+/// The keypad's expression while it is open.
+#[cfg(test)]
+pub(crate) fn keypad_text(app: &SolveApp) -> Option<&str> {
+    app.viewport.touch_modeling.keypad.as_ref().map(|k| k.text.as_str())
 }
 
 /// Whether a selection pull is under way.
@@ -508,29 +588,72 @@ pub(crate) fn confirm_on_background(app: &mut SolveApp, ctx: &egui::Context) -> 
     true
 }
 
-/// The tool strip's number pad: the value it edits and what has been typed.
+/// The tool strip's calculator pad: the value it edits and the expression typed.
 pub(crate) struct Keypad {
     command: &'static str,
     label: &'static str,
+    kind: ValueKind,
     text: String,
     /// The next key replaces the text (it still shows the value the pad opened with).
     replace: bool,
 }
 
+/// The pad's keys, row by row: digits and operators. Units follow on their own row.
+const KEYPAD_ROWS: [&[&str]; 4] = [&["7", "8", "9", "÷", "("], &["4", "5", "6", "×", ")"], &["1", "2", "3", "−", "^"], &["0", ".", "+"]];
+
+/// What a key types into the expression: operators in the expression language's spelling,
+/// units with a space before them.
+fn key_text(key: &str) -> &str {
+    match key {
+        "÷" => "/",
+        "×" => "*",
+        "−" => "-",
+        "mm" => " mm",
+        "cm" => " cm",
+        "in" => " in",
+        "°" => " deg",
+        _ => key,
+    }
+}
+
 fn edit_keypad(pad: &mut Keypad, key: &str) {
+    let operator = matches!(key, "÷" | "×" | "+" | "^" | ")") || key_text(key).starts_with(' ');
     if pad.replace {
-        pad.text.clear();
+        // An operator or unit goes on from the value shown; anything else starts afresh.
+        if !operator {
+            pad.text.clear();
+        }
         pad.replace = false;
     }
-    if key == "-" {
-        if pad.text.starts_with('-') {
-            pad.text.remove(0);
-        } else {
-            pad.text.insert(0, '-');
-        }
-    } else if pad.text.len() < 128 {
-        pad.text.push_str(key);
+    if pad.text.len() >= 256 {
+        return;
     }
+    // A unit names the whole expression typed: "3/4" then "in" is three quarters of an inch.
+    let unit = key_text(key).starts_with(' ');
+    if unit && pad.text.trim().parse::<f64>().is_err() && !pad.text.trim().is_empty() {
+        pad.text = format!("({})*1{}", pad.text.trim(), key_text(key));
+    } else {
+        pad.text.push_str(key_text(key));
+    }
+}
+
+/// The units the pad offers for a value of `kind`.
+fn keypad_units(kind: ValueKind) -> &'static [&'static str] {
+    match kind {
+        ValueKind::Length => &["mm", "cm", "in"],
+        ValueKind::Angle => &["°"],
+        _ => &[],
+    }
+}
+
+/// The pad's expression evaluated, shown as it will be used, or the reason it can't be.
+fn keypad_result(app: &SolveApp, pad: &Keypad) -> Result<String, String> {
+    let value = crate::length_input::eval(&app.session.doc, &pad.text, pad.kind).map_err(|e| e.to_string())?;
+    Ok(match pad.kind {
+        ValueKind::Length => crate::length_input::shown(&app.session.doc, value),
+        ValueKind::Angle => format!("{:.4}°", value.to_degrees()),
+        _ => format!("{value:.4}"),
+    })
 }
 
 /// The strip for an open Extrude, Offset Face, Fillet, Chamfer or Move: its value (a tap opens
@@ -565,18 +688,33 @@ pub(crate) fn show_tool_controls(app: &mut SolveApp, ui: &egui::Ui, view: egui::
     let mut apply = false;
     let mut cancel = false;
     let mut keypad = keypad.filter(|k| k.command == command && d.primary().is_some_and(|(label, _, _)| k.label == label));
+    if app.viewport.touch_modeling.keypad_for.take_if(|c| *c == command).is_some()
+        && let Some((label, kind, value)) = d.primary()
+    {
+        keypad = Some(Keypad { command, label, kind, text: value.clone(), replace: true });
+    } else if app.start_after_roll.as_ref().is_none_or(|(id, _)| id != command) {
+        app.viewport.touch_modeling.keypad_for = None;
+    }
     let mut write_value = None;
     let mut close_keypad = false;
+    let pad_result = keypad.as_ref().map(|pad| keypad_result(app, pad));
     touch_sheet(ui, view, "touch_tool_controls", |ui| {
         if let Some(pad) = keypad.as_mut() {
             ui.horizontal(|ui| {
                 ui_kit::text(ui, solidcraft_ui_text::tr_label(pad.label), ui_kit::Text::Inline);
                 ui_kit::text(ui, pad.text.as_str(), ui_kit::Text::Inline);
             });
-            for row in [["7", "8", "9"], ["4", "5", "6"], ["1", "2", "3"], ["-", "0", "."]] {
+            let result = match &pad_result {
+                Some(Ok(shown)) => format!("= {shown}"),
+                Some(Err(why)) => why.clone(),
+                None => String::new(),
+            };
+            ui_kit::text(ui, &result, ui_kit::Text::Inline);
+            let units = keypad_units(pad.kind);
+            for row in KEYPAD_ROWS.iter().copied().chain((!units.is_empty()).then_some(units)) {
                 ui.horizontal(|ui| {
                     for key in row {
-                        let response = touch_button(ui, key, ui_kit::Button::Normal);
+                        let response = touch_button(ui, *key, ui_kit::Button::Normal);
                         crate::scenario::publish_handle(&format!("touch_key:{key}"), response.rect.center());
                         if response.clicked() {
                             edit_keypad(pad, key);
@@ -592,9 +730,10 @@ pub(crate) fn show_tool_controls(app: &mut SolveApp, ui: &egui::Ui, view: egui::
                 if touch_button(ui, cancel_label.as_str(), ui_kit::Button::Normal).clicked() {
                     close_keypad = true;
                 } else {
-                    let response = touch_button(ui, apply_label.as_str(), ui_kit::Button::Primary);
+                    let valid = matches!(pad_result, Some(Ok(_)));
+                    let response = touch_button(ui, apply_label.as_str(), if valid { ui_kit::Button::Primary } else { ui_kit::Button::Enabled(false) });
                     crate::scenario::publish_handle("touch_accept_value", response.rect.center());
-                    if response.clicked() {
+                    if valid && response.clicked() {
                         write_value = Some(pad.text.clone());
                         close_keypad = true;
                     }
@@ -603,11 +742,11 @@ pub(crate) fn show_tool_controls(app: &mut SolveApp, ui: &egui::Ui, view: egui::
             return;
         }
         ui.horizontal(|ui| {
-            if let Some((label, _, value)) = d.primary() {
+            if let Some((label, kind, value)) = d.primary() {
                 let response = touch_button(ui, format!("{}  {}", solidcraft_ui_text::tr_label(label), value), ui_kit::Button::Normal);
                 crate::scenario::publish_handle("touch_value", response.rect.center());
                 if response.clicked() {
-                    keypad = Some(Keypad { command, label, text: value.clone(), replace: true });
+                    keypad = Some(Keypad { command, label, kind, text: value.clone(), replace: true });
                 }
             }
             if let Some((operation, auto)) = selected {
@@ -686,4 +825,36 @@ pub(crate) fn finger_double_tap(app: &mut SolveApp, proj: &Proj, p: Pos2) -> boo
     let mut items: Vec<Sel> = app.session.selection.iter().filter(|s| **s != part && !whole.contains(s)).cloned().collect();
     items.extend(whole);
     app.run("select.set", json!({ "items": items })).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pad(text: &str) -> Keypad {
+        Keypad { command: "solid.extrude", label: "Distance", kind: ValueKind::Length, text: text.into(), replace: true }
+    }
+
+    #[test]
+    fn the_keypad_types_an_expression_with_operators_and_units() {
+        let mut p = pad("10 mm");
+        edit_keypad(&mut p, "×");
+        edit_keypad(&mut p, "2");
+        assert_eq!(p.text, "10 mm*2", "an operator goes on from the value shown");
+        let mut p = pad("10 mm");
+        for key in ["(", "1", "+", "2", ")", "÷", "4", "in"] {
+            edit_keypad(&mut p, key);
+        }
+        assert_eq!(p.text, "((1+2)/4)*1 in", "a digit starts afresh; a unit names the whole expression");
+        let doc = solidcraft_engine::doc::Document::default();
+        let mm = crate::length_input::eval(&doc, &p.text, ValueKind::Length).unwrap();
+        assert!((mm - 19.05).abs() < 1e-6, "{mm}");
+        let mut p = pad("0");
+        for key in ["4", "5", "°"] {
+            edit_keypad(&mut p, key);
+        }
+        p.kind = ValueKind::Angle;
+        assert_eq!(p.text, "45 deg");
+        assert_eq!(keypad_units(ValueKind::Angle), &["°"]);
+    }
 }

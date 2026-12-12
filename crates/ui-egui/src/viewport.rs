@@ -12413,7 +12413,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
-            if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
+            if crate::touch_modeling::on(app) && crate::touch_modeling::tap_selection_handle(app, &proj, p) {
+                // Pen and touch modeling: a tap on the selection's arrow or its label types the value.
+            } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
             } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
@@ -16471,6 +16473,47 @@ mod tests {
         h.app.run("select.set", json!({"items": [Sel::Body { name: "Body1".into() }]})).unwrap();
         h.frames(2);
         assert!(crate::touch_modeling::body_triad(&h.app).is_some(), "a selected body shows the Move triad");
+    }
+
+    /// Pen and touch modeling: two bodies are offered Combine first, filled in from the
+    /// selection; several faces of one body still get an arrow; a tap on the arrow's label opens
+    /// Offset Face with the keypad on its value.
+    #[test]
+    fn touch_modeling_offers_combine_multi_face_arrows_and_tap_to_type() {
+        let mut h = pencil_box();
+        h.app.preferences.pencil_mode = false;
+        h.app.preferences.shapr_mode = true;
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [8, 8, 8], "body_name": "Small", "operation": "new"})).unwrap();
+        h.frames(2);
+        h.app.run("select.set", json!({"items": [Sel::Body { name: "Body1".into() }, Sel::Body { name: "Small".into() }]})).unwrap();
+        h.frames(2);
+        let actions: Vec<_> = crate::touch_modeling::contextual_actions(&h.app).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(actions.first(), Some(&"solid.combine"), "{actions:?}");
+        assert!(actions.contains(&"solid.mirror") && actions.contains(&"selection.delete"), "{actions:?}");
+        h.step(&json!({"click": {"handle": "touch_action:solid.combine"}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().expect("Combine opens");
+        assert_eq!(d.command(), Some("solid.combine"));
+        assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Body1".into() }]);
+        assert_eq!(d.inputs[1].items, vec![Sel::Body { name: "Small".into() }]);
+        crate::dialogs::cancel(&mut h.app);
+
+        let top = crate::dialogs::face_sel_on(&h.app.session, Some("Body1"), Vec3::new(2.0, 2.0, 10.0)).unwrap();
+        let side = crate::dialogs::face_sel_on(&h.app.session, Some("Body1"), Vec3::new(10.0, 5.0, 5.0)).unwrap();
+        h.app.run("select.set", json!({"items": [top.clone(), side]})).unwrap();
+        h.frames(2);
+        assert!(crate::touch_modeling::selection_gizmo(&h.app).is_some(), "two faces of one body get an arrow");
+
+        h.app.run("select.set", json!({"items": [top]})).unwrap();
+        h.frames(2);
+        let [x, y] = h.at(&json!({"handle": "touch_selection_label"})).unwrap();
+        let label = pos2(x as f32, y as f32);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(label), button(label, true)]);
+        h.frame_with(vec![button(label, false)]);
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.offset_face"));
+        assert!(crate::touch_modeling::keypad_text(&h.app).is_some(), "the keypad opens on the value");
     }
 
     #[test]
